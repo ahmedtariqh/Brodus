@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#10161c">
+  <title>Brodus — Circuit Workbench</title>
+  <link rel="stylesheet" href="./src/style.css">
+</head>
+<body>
+  <header class="mast">
+    <div class="identity"><span class="logo" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 6h5l4 4h5M5 18h5l4-4h5"/><circle cx="5" cy="6" r="1.5"/><circle cx="5" cy="18" r="1.5"/><circle cx="19" cy="10" r="1.5"/><circle cx="19" cy="14" r="1.5"/></svg></span>
+      <div><strong>Brodus</strong><span class="micro">CIRCUIT WORKBENCH</span></div>
+    </div>
+    <div class="header-actions">
+      <button id="new">New</button><button id="demo">Example</button><button id="open">Open</button>
+      <input id="file" type="file" accept=".json,.copperlab,.cir,.sp,.spice,.net,.kicad_pcb,.kicad_sch,.PcbDoc,.brd,.zip,.kicad_sym,.kicad_mod,.SchLib,.PcbLib,.IntLib,.PrjPcb,.kicad_pro" hidden>
+      <button id="save" class="primary">Save project</button>
+    </div>
+  </header>
+  <div class="projectbar">
+    <div class="project-label"><span class="micro">PROJECT</span><strong id="project-title"></strong></div>
+    <nav id="views" aria-label="Workbench views">
+      <button data-view="schematic" aria-pressed="true"><span>01</span> Schematic</button>
+      <button data-view="board" aria-pressed="false"><span>02</span> PCB layout</button>
+      <button data-view="simulation" aria-pressed="false"><span>03</span> Simulation</button>
+      <button data-view="automation" aria-pressed="false"><span>04</span> Automation</button>
+      <button data-view="integrations" aria-pressed="false"><span>05</span> Integrations</button>
+      <button data-view="library" aria-pressed="false"><span>06</span> Library</button>
+      <button data-view="cost" aria-pressed="false"><span>07</span> BOM cost</button>
+    </nav>
+    <div class="edition"><span class="status-dot"></span> LOCAL WORKSPACE <span class="version">v0.4</span></div>
+  </div>
+  <main class="workbench">
+    <div class="mobile-switches" aria-label="Mobile panels">
+      <button data-action="mobile-tools" aria-controls="left">Tools</button>
+      <button data-action="mobile-inspector" aria-controls="right">Inspector</button>
+      <button data-action="cowork-toggle" aria-controls="right">Cowork</button>
+    </div>
+    <aside id="left" class="panel left" aria-label="Tools"></aside>
+    <section class="center" aria-label="Design workspace">
+      <div id="toolbar" class="toolbar"></div>
+      <div class="canvas-frame" id="canvas-frame">
+        <svg id="drawing" xmlns="http://www.w3.org/2000/svg" role="group" aria-label="Editable design canvas"></svg>
+        <section id="results" hidden aria-label="Simulation results"></section>
+        <div id="canvas-caption" class="canvas-caption"></div>
+      </div>
+      <div id="status" role="status" class="status"></div>
+    </section>
+    <aside id="right" class="panel right" aria-label="Project inspector"></aside>
+  </main>
+  <script type="module" src="./src/app.js"></script>
+</body>
+</html>

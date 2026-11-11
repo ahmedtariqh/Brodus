@@ -1,0 +1,9 @@
+{
+  "name": "rc-filter-assembly",
+  "gate": "errors",
+  "outputs": ["checks", "bom", "placement", "board_svg", "spice"],
+  "variants": [
+    { "name": "standard" },
+    { "name": "alternate", "values": { "R1": "2k" }, "dnp": ["C1"] }
+  ]
+}

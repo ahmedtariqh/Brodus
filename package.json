@@ -1,0 +1,20 @@
+{
+  "name": "brodus",
+  "version": "0.4.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "start": "node scripts/serve.mjs",
+    "test": "node --test",
+    "fab": "node scripts/fabricate.mjs",
+    "job": "node scripts/jobs.mjs",
+    "mcp": "node scripts/mcp.mjs",
+    "import": "node scripts/import.mjs",
+    "import:watch": "node scripts/watch-import.mjs"
+  },
+  "engines": {
+    "node": ">=20.3"
+  }
+}
