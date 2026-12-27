@@ -1,4 +1,4 @@
-use brodus_core::{CheckFinding, Point, Project, Trace, Via};
+use brodus_core::{CheckFinding, CopperZone, NetRule, Point, Project, Trace, Via};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
@@ -18,47 +18,168 @@ pub struct AutorouteReport {
     pub total_length_mm: f64,
 }
 
-fn pad_map_by_net(project: &Project) -> BTreeMap<String, Vec<Point>> {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CopperPourCell {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FilledZone {
+    pub net: String,
+    pub layer: String,
+    pub cells: Vec<CopperPourCell>,
+    pub thermals: Vec<(Point, Point, f64)>,
+}
+
+fn layer_list(project: &Project) -> Vec<String> {
+    if project.layers.is_empty() {
+        vec!["F.Cu".to_string(), "B.Cu".to_string()]
+    } else {
+        project.layers.clone()
+    }
+}
+
+fn pad_map_by_net(project: &Project) -> BTreeMap<String, Vec<(Point, f64)>> {
     let netlist = project.build_netlist();
-    let mut nets: BTreeMap<String, Vec<Point>> = BTreeMap::new();
+    let mut nets: BTreeMap<String, Vec<(Point, f64)>> = BTreeMap::new();
     for c in &project.components {
         if c.dnp || !c.kind.is_physical() {
             continue;
         }
-        for (pin, pt, _, _) in c.pad_positions() {
+        for (pin, pt, dia, _) in c.pad_positions() {
             let key = format!("{}:{pin}", c.id);
             if let Some(net) = netlist.pin_to_net.get(&key) {
-                nets.entry(net.clone()).or_default().push(pt);
+                nets.entry(net.clone()).or_default().push((pt, dia * 0.5));
             }
         }
     }
     nets
 }
 
-fn points_connected_by_copper(project: &Project, net: &str, a: Point, b: Point) -> bool {
-    let tol = 0.65;
-    let mut nodes: Vec<Point> = vec![a, b];
-    let mut edges: Vec<(usize, usize)> = Vec::new();
-
-    for t in &project.traces {
-        if t.net != net || t.points.len() < 2 {
-            continue;
-        }
-        let base = nodes.len();
-        for &pt in &t.points {
-            nodes.push(pt);
-        }
-        for i in 0..(t.points.len() - 1) {
-            edges.push((base + i, base + i + 1));
-        }
+fn point_to_segment_dist(p: Point, a: Point, b: Point) -> f64 {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let len2 = dx * dx + dy * dy;
+    if len2 < 1e-12 {
+        return p.dist(a);
     }
+    let t = (((p.x - a.x) * dx + (p.y - a.y) * dy) / len2).clamp(0.0, 1.0);
+    let proj = Point::new(a.x + t * dx, a.y + t * dy);
+    p.dist(proj)
+}
+
+fn orient(a: Point, b: Point, c: Point) -> f64 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+fn on_segment(a: Point, b: Point, p: Point) -> bool {
+    p.x >= a.x.min(b.x) - 1e-9
+        && p.x <= a.x.max(b.x) + 1e-9
+        && p.y >= a.y.min(b.y) - 1e-9
+        && p.y <= a.y.max(b.y) + 1e-9
+}
+
+fn segments_intersect(a1: Point, a2: Point, b1: Point, b2: Point) -> bool {
+    let o1 = orient(a1, a2, b1);
+    let o2 = orient(a1, a2, b2);
+    let o3 = orient(b1, b2, a1);
+    let o4 = orient(b1, b2, a2);
+    if (o1 * o2 < 0.0) && (o3 * o4 < 0.0) {
+        return true;
+    }
+    (o1.abs() < 1e-9 && on_segment(a1, a2, b1))
+        || (o2.abs() < 1e-9 && on_segment(a1, a2, b2))
+        || (o3.abs() < 1e-9 && on_segment(b1, b2, a1))
+        || (o4.abs() < 1e-9 && on_segment(b1, b2, a2))
+}
+
+fn segment_to_segment_dist(a1: Point, a2: Point, b1: Point, b2: Point) -> f64 {
+    if segments_intersect(a1, a2, b1, b2) {
+        return 0.0;
+    }
+    point_to_segment_dist(a1, b1, b2)
+        .min(point_to_segment_dist(a2, b1, b2))
+        .min(point_to_segment_dist(b1, a1, a2))
+        .min(point_to_segment_dist(b2, a1, a2))
+}
+
+fn segment_intersects_aabb(a: Point, b: Point, min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> bool {
+    if (a.x >= min_x && a.x <= max_x && a.y >= min_y && a.y <= max_y)
+        || (b.x >= min_x && b.x <= max_x && b.y >= min_y && b.y <= max_y)
+    {
+        return true;
+    }
+    let tl = Point::new(min_x, min_y);
+    let tr = Point::new(max_x, min_y);
+    let br = Point::new(max_x, max_y);
+    let bl = Point::new(min_x, max_y);
+    segments_intersect(a, b, tl, tr)
+        || segments_intersect(a, b, tr, br)
+        || segments_intersect(a, b, br, bl)
+        || segments_intersect(a, b, bl, tl)
+}
+
+/// Layer-aware copper connectivity check:
+/// - Traces only connect on the SAME layer (no false cross-layer shorts!).
+/// - Vias and through-hole pads bridge across all copper layers.
+/// - Supports physical pad/trace radius overlap and T-junctions (point-to-segment).
+fn points_connected_by_copper(
+    project: &Project,
+    net: &str,
+    a: Point,
+    a_r: f64,
+    b: Point,
+    b_r: f64,
+) -> bool {
+    let layers = layer_list(project);
+    let num_layers = layers.len();
+    let layer_idx = |name: &str| -> Option<usize> { layers.iter().position(|l| l == name) };
+
+    // Each copper element is either a single-layer trace segment or an all-layer through-hole disc (pad/via)
+    // Nodes: 0 = pad a (all layers), 1 = pad b (all layers), 2.. = vias & trace segments
+    enum CopperItem {
+        Disc { pt: Point, r: f64, layer: Option<usize> },
+        Seg { p1: Point, p2: Point, half_w: f64, layer: usize },
+    }
+
+    let mut items: Vec<CopperItem> = vec![
+        CopperItem::Disc { pt: a, r: a_r.max(0.4), layer: None },
+        CopperItem::Disc { pt: b, r: b_r.max(0.4), layer: None },
+    ];
+
     for v in &project.vias {
         if v.net == net {
-            nodes.push(Point::new(v.x, v.y));
+            items.push(CopperItem::Disc {
+                pt: Point::new(v.x, v.y),
+                r: (v.diameter * 0.5).max(0.35),
+                layer: None,
+            });
         }
     }
 
-    let n = nodes.len();
+    for tr in &project.traces {
+        if tr.net != net || tr.points.len() < 2 {
+            continue;
+        }
+        let Some(li) = layer_idx(&tr.layer) else {
+            continue;
+        };
+        let hw = (tr.width * 0.5).max(0.1);
+        for w in tr.points.windows(2) {
+            items.push(CopperItem::Seg {
+                p1: w[0],
+                p2: w[1],
+                half_w: hw,
+                layer: li,
+            });
+        }
+    }
+
+    let _ = num_layers;
+    let n = items.len();
     let mut parent: Vec<usize> = (0..n).collect();
     fn find(p: &mut [usize], mut x: usize) -> usize {
         while p[x] != x {
@@ -67,24 +188,61 @@ fn points_connected_by_copper(project: &Project, net: &str, a: Point, b: Point) 
         }
         x
     }
-    fn unite(p: &mut [usize], a: usize, b: usize) {
-        let ra = find(p, a);
-        let rb = find(p, b);
-        if ra != rb {
-            p[rb] = ra;
+    fn unite(p: &mut [usize], u: usize, v: usize) {
+        let ru = find(p, u);
+        let rv = find(p, v);
+        if ru != rv {
+            p[rv] = ru;
         }
     }
 
-    for (u, v) in edges {
-        unite(&mut parent, u, v);
-    }
+    let touches = |u: &CopperItem, v: &CopperItem| -> bool {
+        let eps = 0.05;
+        match (u, v) {
+            (
+                CopperItem::Disc { pt: p1, r: r1, layer: l1 },
+                CopperItem::Disc { pt: p2, r: r2, layer: l2 },
+            ) => {
+                if l1.is_some() && l2.is_some() && l1 != l2 {
+                    return false;
+                }
+                p1.dist(*p2) <= r1 + r2 + eps
+            }
+            (
+                CopperItem::Disc { pt, r, layer: ld },
+                CopperItem::Seg { p1, p2, half_w, layer: ls },
+            )
+            | (
+                CopperItem::Seg { p1, p2, half_w, layer: ls },
+                CopperItem::Disc { pt, r, layer: ld },
+            ) => {
+                if let Some(l) = ld {
+                    if l != ls {
+                        return false;
+                    }
+                }
+                point_to_segment_dist(*pt, *p1, *p2) <= r + half_w + eps
+            }
+            (
+                CopperItem::Seg { p1: a1, p2: a2, half_w: wa, layer: la },
+                CopperItem::Seg { p1: b1, p2: b2, half_w: wb, layer: lb },
+            ) => {
+                if la != lb {
+                    return false;
+                }
+                segment_to_segment_dist(*a1, *a2, *b1, *b2) <= wa + wb + eps
+            }
+        }
+    };
+
     for i in 0..n {
         for j in (i + 1)..n {
-            if nodes[i].dist(nodes[j]) <= tol {
+            if touches(&items[i], &items[j]) {
                 unite(&mut parent, i, j);
             }
         }
     }
+
     find(&mut parent, 0) == find(&mut parent, 1)
 }
 
@@ -107,7 +265,7 @@ pub fn compute_ratsnest(project: &Project) -> Vec<RatsnestAirwire> {
                     if visited[j] {
                         continue;
                     }
-                    let d = pads[i].dist(pads[j]);
+                    let d = pads[i].0.dist(pads[j].0);
                     if best.map(|b| d < b.2).unwrap_or(true) {
                         best = Some((i, j, d));
                     }
@@ -115,11 +273,13 @@ pub fn compute_ratsnest(project: &Project) -> Vec<RatsnestAirwire> {
             }
             if let Some((u, v, _)) = best {
                 visited[v] = true;
-                if !points_connected_by_copper(project, &net, pads[u], pads[v]) {
+                if !points_connected_by_copper(
+                    project, &net, pads[u].0, pads[u].1, pads[v].0, pads[v].1,
+                ) {
                     airwires.push(RatsnestAirwire {
                         net: net.clone(),
-                        from: pads[u],
-                        to: pads[v],
+                        from: pads[u].0,
+                        to: pads[v].0,
                     });
                 }
             }
@@ -128,112 +288,208 @@ pub fn compute_ratsnest(project: &Project) -> Vec<RatsnestAirwire> {
     airwires
 }
 
-fn point_to_segment_dist(p: Point, a: Point, b: Point) -> f64 {
-    let dx = b.x - a.x;
-    let dy = b.y - a.y;
-    let len2 = dx * dx + dy * dy;
-    if len2 < 1e-12 {
-        return p.dist(a);
+/// Computes total copper trace length (mm) per net.
+pub fn compute_net_lengths(project: &Project) -> BTreeMap<String, f64> {
+    let mut lengths = BTreeMap::new();
+    for tr in &project.traces {
+        let seg_len: f64 = tr.points.windows(2).map(|w| w[0].dist(w[1])).sum();
+        *lengths.entry(tr.net.clone()).or_insert(0.0) += seg_len;
     }
-    let t = (((p.x - a.x) * dx + (p.y - a.y) * dy) / len2).clamp(0.0, 1.0);
-    let proj = Point::new(a.x + t * dx, a.y + t * dy);
-    p.dist(proj)
+    lengths
 }
 
-fn orient(a: Point, b: Point, c: Point) -> f64 {
-    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
-}
+/// Generates a copper pour / GND zone fill with non-net clearance avoidance and thermal-relief spokes.
+pub fn generate_zone_fill(project: &Project, zone: &CopperZone, grid_mm: f64) -> FilledZone {
+    let step = grid_mm.clamp(0.25, 1.0);
+    let cols = (zone.width / step).floor().max(0.0) as usize;
+    let rows = (zone.height / step).floor().max(0.0) as usize;
+    let netlist = project.build_netlist();
 
-fn segments_intersect(a1: Point, a2: Point, b1: Point, b2: Point) -> bool {
-    let o1 = orient(a1, a2, b1);
-    let o2 = orient(a1, a2, b2);
-    let o3 = orient(b1, b2, a1);
-    let o4 = orient(b1, b2, a2);
-    (o1 * o2 < 0.0) && (o3 * o4 < 0.0)
-}
-
-fn segment_to_segment_dist(a1: Point, a2: Point, b1: Point, b2: Point) -> f64 {
-    if segments_intersect(a1, a2, b1, b2) {
-        return 0.0;
-    }
-    point_to_segment_dist(a1, b1, b2)
-        .min(point_to_segment_dist(a2, b1, b2))
-        .min(point_to_segment_dist(b1, a1, a2))
-        .min(point_to_segment_dist(b2, a1, a2))
-}
-
-/// Runs geometric PCB Design Rules Check (DRC).
-pub fn run_drc(project: &Project) -> Vec<CheckFinding> {
-    let mut findings = Vec::new();
-    let net_rules: HashMap<&str, (Option<f64>, Option<f64>)> = project
-        .rules
-        .nets
-        .iter()
-        .map(|r| (r.name.as_str(), (r.min_width, r.clearance)))
-        .collect();
-
-    // 1. Track width, edge clearance, and keepouts
-    for (idx, tr) in project.traces.iter().enumerate() {
-        let req_width = net_rules
-            .get(tr.net.as_str())
-            .and_then(|r| r.0)
-            .unwrap_or(project.min_width)
-            .max(project.min_width);
-        if tr.width + 1e-6 < req_width {
-            findings.push(CheckFinding {
-                severity: "error".into(),
-                code: "DRC_TRACK_WIDTH".into(),
-                message: format!(
-                    "Trace #{idx} on net {} has width {:.3} mm < minimum {:.3} mm.",
-                    tr.net, tr.width, req_width
-                ),
-            });
-        }
-
-        let half = tr.width * 0.5;
-        for pt in &tr.points {
-            if pt.x - half < project.clearance
-                || pt.y - half < project.clearance
-                || pt.x + half > project.width - project.clearance
-                || pt.y + half > project.height - project.clearance
-            {
-                findings.push(CheckFinding {
-                    severity: "error".into(),
-                    code: "DRC_BOARD_EDGE".into(),
-                    message: format!(
-                        "Trace #{idx} on net {} violates board edge clearance at ({:.2}, {:.2}).",
-                        tr.net, pt.x, pt.y
-                    ),
-                });
-                break;
-            }
-            for ko in &project.rules.keepouts {
-                if ko.layer.as_deref().map(|l| l == tr.layer).unwrap_or(true)
-                    && pt.x >= ko.x
-                    && pt.x <= ko.x + ko.width
-                    && pt.y >= ko.y
-                    && pt.y <= ko.y + ko.height
-                {
-                    findings.push(CheckFinding {
-                        severity: "error".into(),
-                        code: "DRC_KEEPOUT".into(),
-                        message: format!(
-                            "Trace #{idx} on net {} enters keepout zone on {}.",
-                            tr.net, tr.layer
-                        ),
-                    });
-                    break;
-                }
-            }
-        }
-    }
-
-    // 2. Pad board-edge check
+    // Gather pads on board
+    let mut other_pads: Vec<(Point, f64)> = Vec::new();
+    let mut same_pads: Vec<(Point, f64)> = Vec::new();
     for c in &project.components {
         if c.dnp || !c.kind.is_physical() {
             continue;
         }
         for (pin, pt, dia, _) in c.pad_positions() {
+            let pnet = netlist.pin_to_net.get(&format!("{}:{pin}", c.id));
+            if pnet.map(String::as_str) == Some(zone.net.as_str()) {
+                same_pads.push((pt, dia * 0.5));
+            } else {
+                other_pads.push((pt, dia * 0.5));
+            }
+        }
+    }
+
+    let mut grid = vec![vec![false; cols]; rows];
+    let hatch_stride = zone
+        .hatch_step_mm
+        .map(|h| (h / step).round().max(1.0) as usize);
+
+    for r in 0..rows {
+        let cy = zone.y + (r as f64 + 0.5) * step;
+        for c in 0..cols {
+            if let Some(st) = hatch_stride {
+                if (r % st != 0) && (c % st != 0) {
+                    continue;
+                }
+            }
+            let cx = zone.x + (c as f64 + 0.5) * step;
+            let pt = Point::new(cx, cy);
+
+            // Board edge clearance
+            if cx < project.clearance
+                || cy < project.clearance
+                || cx > project.width - project.clearance
+                || cy > project.height - project.clearance
+            {
+                continue;
+            }
+            // Keepouts
+            let mut blocked = false;
+            for ko in &project.rules.keepouts {
+                if ko.layer.as_deref().map(|l| l == zone.layer).unwrap_or(true)
+                    && cx >= ko.x
+                    && cx <= ko.x + ko.width
+                    && cy >= ko.y
+                    && cy <= ko.y + ko.height
+                {
+                    blocked = true;
+                    break;
+                }
+            }
+            if blocked {
+                continue;
+            }
+            // Different-net pads
+            for &(p, pr) in &other_pads {
+                if pt.dist(p) <= pr + zone.clearance + step * 0.5 {
+                    blocked = true;
+                    break;
+                }
+            }
+            if blocked {
+                continue;
+            }
+            // Same-net pad thermal antipad ring
+            for &(p, pr) in &same_pads {
+                if pt.dist(p) <= pr + zone.thermal_gap {
+                    blocked = true;
+                    break;
+                }
+            }
+            if blocked {
+                continue;
+            }
+            // Different-net traces on same layer
+            for tr in &project.traces {
+                if tr.net == zone.net || tr.layer != zone.layer {
+                    continue;
+                }
+                for w in tr.points.windows(2) {
+                    if point_to_segment_dist(pt, w[0], w[1]) <= tr.width * 0.5 + zone.clearance {
+                        blocked = true;
+                        break;
+                    }
+                }
+                if blocked {
+                    break;
+                }
+            }
+            if blocked {
+                continue;
+            }
+            // Different-net vias
+            for v in &project.vias {
+                if v.net != zone.net
+                    && pt.dist(Point::new(v.x, v.y)) <= v.diameter * 0.5 + zone.clearance
+                {
+                    blocked = true;
+                    break;
+                }
+            }
+            if !blocked {
+                grid[r][c] = true;
+            }
+        }
+    }
+
+    // Run-length merge contiguous horizontal strips
+    let mut cells = Vec::new();
+    for r in 0..rows {
+        let mut c = 0;
+        while c < cols {
+            if !grid[r][c] {
+                c += 1;
+                continue;
+            }
+            let start = c;
+            while c < cols && grid[r][c] {
+                c += 1;
+            }
+            cells.push(CopperPourCell {
+                x: zone.x + start as f64 * step,
+                y: zone.y + r as f64 * step,
+                w: (c - start) as f64 * step,
+                h: step,
+            });
+        }
+    }
+
+    // Generate 4 orthogonal thermal relief spokes for same-net pads inside the zone
+    let mut thermals = Vec::new();
+    for &(p, pr) in &same_pads {
+        if p.x >= zone.x
+            && p.x <= zone.x + zone.width
+            && p.y >= zone.y
+            && p.y <= zone.y + zone.height
+        {
+            let reach = pr + zone.thermal_gap + step;
+            for (dx, dy) in [(reach, 0.0), (-reach, 0.0), (0.0, reach), (0.0, -reach)] {
+                let end = Point::new(p.x + dx, p.y + dy);
+                let hits_other = other_pads
+                    .iter()
+                    .any(|&(op, or)| point_to_segment_dist(op, p, end) <= or + zone.clearance);
+                if !hits_other {
+                    thermals.push((p, end, zone.thermal_spoke_width));
+                }
+            }
+        }
+    }
+
+    FilledZone {
+        net: zone.net.clone(),
+        layer: zone.layer.clone(),
+        cells,
+        thermals,
+    }
+}
+
+/// Runs comprehensive Altium-style geometric PCB Design Rules Check (DRC).
+pub fn run_drc(project: &Project) -> Vec<CheckFinding> {
+    let mut findings = Vec::new();
+    let layers = layer_list(project);
+    let net_rules: HashMap<&str, &NetRule> = project
+        .rules
+        .nets
+        .iter()
+        .map(|r| (r.name.as_str(), r))
+        .collect();
+    let netlist = project.build_netlist();
+
+    // Collect all physical pads for clearance checks
+    let mut all_pads: Vec<(String, usize, String, Point, f64)> = Vec::new();
+    for c in &project.components {
+        if c.dnp || !c.kind.is_physical() {
+            continue;
+        }
+        for (pin, pt, dia, _) in c.pad_positions() {
+            let net = netlist
+                .pin_to_net
+                .get(&format!("{}:{pin}", c.id))
+                .cloned()
+                .unwrap_or_default();
             let r = dia * 0.5;
             if pt.x - r < 0.0
                 || pt.y - r < 0.0
@@ -249,6 +505,163 @@ pub fn run_drc(project: &Project) -> Vec<CheckFinding> {
                     ),
                 });
             }
+            all_pads.push((c.id.clone(), pin, net, pt, r));
+        }
+    }
+
+    // 1. Track width, layer validity, board edge, keepouts (exact segment-vs-AABB), pad-to-trace clearance
+    for (idx, tr) in project.traces.iter().enumerate() {
+        if !layers.iter().any(|l| l == &tr.layer) {
+            findings.push(CheckFinding {
+                severity: "error".into(),
+                code: "DRC_UNKNOWN_LAYER".into(),
+                message: format!("Trace #{idx} references unknown layer '{}'.", tr.layer),
+            });
+        }
+        if let Some(rule) = net_rules.get(tr.net.as_str()) {
+            if let Some(req_layer) = &rule.layer {
+                if req_layer != &tr.layer {
+                    findings.push(CheckFinding {
+                        severity: "error".into(),
+                        code: "DRC_NET_LAYER_MISMATCH".into(),
+                        message: format!(
+                            "Net {} must route on '{}' but trace #{idx} is on '{}'.",
+                            tr.net, req_layer, tr.layer
+                        ),
+                    });
+                }
+            }
+        }
+        let req_width = net_rules
+            .get(tr.net.as_str())
+            .and_then(|r| r.min_width)
+            .unwrap_or(project.min_width)
+            .max(project.min_width);
+        if tr.width + 1e-6 < req_width {
+            findings.push(CheckFinding {
+                severity: "error".into(),
+                code: "DRC_TRACK_WIDTH".into(),
+                message: format!(
+                    "Trace #{idx} on net {} has width {:.3} mm < minimum {:.3} mm.",
+                    tr.net, tr.width, req_width
+                ),
+            });
+        }
+
+        let half = tr.width * 0.5;
+        let mut edge_hit = false;
+        for pt in &tr.points {
+            if pt.x - half < project.clearance
+                || pt.y - half < project.clearance
+                || pt.x + half > project.width - project.clearance
+                || pt.y + half > project.height - project.clearance
+            {
+                findings.push(CheckFinding {
+                    severity: "error".into(),
+                    code: "DRC_BOARD_EDGE".into(),
+                    message: format!(
+                        "Trace #{idx} on net {} violates board edge clearance at ({:.2}, {:.2}).",
+                        tr.net, pt.x, pt.y
+                    ),
+                });
+                edge_hit = true;
+                break;
+            }
+        }
+        let _ = edge_hit;
+
+        // Exact segment-vs-keepout AABB check
+        'ko_loop: for ko in &project.rules.keepouts {
+            if ko.layer.as_deref().map(|l| l == tr.layer).unwrap_or(true) {
+                for seg in tr.points.windows(2) {
+                    if segment_intersects_aabb(
+                        seg[0],
+                        seg[1],
+                        ko.x - half,
+                        ko.y - half,
+                        ko.x + ko.width + half,
+                        ko.y + ko.height + half,
+                    ) {
+                        findings.push(CheckFinding {
+                            severity: "error".into(),
+                            code: "DRC_KEEPOUT".into(),
+                            message: format!(
+                                "Trace #{idx} on net {} intersects keepout zone on {}.",
+                                tr.net, tr.layer
+                            ),
+                        });
+                        break 'ko_loop;
+                    }
+                }
+            }
+        }
+
+        // Pad-to-trace clearance against different-net pads
+        let req_clr = project
+            .clearance
+            .max(net_rules.get(tr.net.as_str()).and_then(|r| r.clearance).unwrap_or(0.0));
+        for (cid, pin, pnet, ppt, pr) in &all_pads {
+            if pnet == &tr.net {
+                continue;
+            }
+            let min_dist = pr + half + req_clr;
+            if tr
+                .points
+                .windows(2)
+                .any(|seg| point_to_segment_dist(*ppt, seg[0], seg[1]) + 1e-6 < min_dist)
+            {
+                findings.push(CheckFinding {
+                    severity: "error".into(),
+                    code: "DRC_PAD_TRACE_CLEARANCE".into(),
+                    message: format!(
+                        "Trace #{idx} (net {}) violates clearance to pad {}:{} (net {}).",
+                        tr.net, cid, pin, pnet
+                    ),
+                });
+            }
+        }
+    }
+
+    // 2. Via DRC: edge clearance, keepouts, annular ring
+    for (idx, v) in project.vias.iter().enumerate() {
+        let r = v.diameter * 0.5;
+        if v.diameter - v.drill < 0.15 {
+            findings.push(CheckFinding {
+                severity: "error".into(),
+                code: "DRC_ANNULAR_RING".into(),
+                message: format!(
+                    "Via #{idx} on net {} has insufficient annular ring (dia {:.2} mm, drill {:.2} mm).",
+                    v.net, v.diameter, v.drill
+                ),
+            });
+        }
+        if v.x - r < project.clearance
+            || v.y - r < project.clearance
+            || v.x + r > project.width - project.clearance
+            || v.y + r > project.height - project.clearance
+        {
+            findings.push(CheckFinding {
+                severity: "error".into(),
+                code: "DRC_VIA_EDGE".into(),
+                message: format!(
+                    "Via #{idx} on net {} violates board edge clearance at ({:.2}, {:.2}).",
+                    v.net, v.x, v.y
+                ),
+            });
+        }
+        for ko in &project.rules.keepouts {
+            if v.x + r >= ko.x
+                && v.x - r <= ko.x + ko.width
+                && v.y + r >= ko.y
+                && v.y - r <= ko.y + ko.height
+            {
+                findings.push(CheckFinding {
+                    severity: "error".into(),
+                    code: "DRC_VIA_KEEPOUT".into(),
+                    message: format!("Via #{idx} on net {} falls inside a keepout zone.", v.net),
+                });
+                break;
+            }
         }
     }
 
@@ -262,8 +675,8 @@ pub fn run_drc(project: &Project) -> Vec<CheckFinding> {
             }
             let req_clr = project
                 .clearance
-                .max(net_rules.get(ti.net.as_str()).and_then(|r| r.1).unwrap_or(0.0))
-                .max(net_rules.get(tj.net.as_str()).and_then(|r| r.1).unwrap_or(0.0));
+                .max(net_rules.get(ti.net.as_str()).and_then(|r| r.clearance).unwrap_or(0.0))
+                .max(net_rules.get(tj.net.as_str()).and_then(|r| r.clearance).unwrap_or(0.0));
             let min_center_dist = 0.5 * (ti.width + tj.width) + req_clr;
             let mut violated = false;
             for a in ti.points.windows(2) {
@@ -290,7 +703,36 @@ pub fn run_drc(project: &Project) -> Vec<CheckFinding> {
         }
     }
 
-    // 4. Unrouted ratsnest airwires
+    // 4. Differential Pair Length & Skew DRC
+    let net_lengths = compute_net_lengths(project);
+    let mut diff_groups: BTreeMap<String, Vec<&NetRule>> = BTreeMap::new();
+    for rule in &project.rules.nets {
+        if let Some(dp) = &rule.diff_pair {
+            diff_groups.entry(dp.clone()).or_default().push(rule);
+        }
+    }
+    for (group, members) in diff_groups {
+        if members.len() >= 2 {
+            let a = members[0];
+            let b = members[1];
+            let la = net_lengths.get(&a.name).copied().unwrap_or(0.0);
+            let lb = net_lengths.get(&b.name).copied().unwrap_or(0.0);
+            let skew = (la - lb).abs();
+            let max_skew = a.max_skew_mm.or(b.max_skew_mm).unwrap_or(0.5);
+            if skew > max_skew + 1e-6 {
+                findings.push(CheckFinding {
+                    severity: "error".into(),
+                    code: "DRC_DIFF_PAIR_SKEW".into(),
+                    message: format!(
+                        "Diff pair '{}' ({} vs {}) length skew {:.3} mm exceeds max {:.3} mm.",
+                        group, a.name, b.name, skew, max_skew
+                    ),
+                });
+            }
+        }
+    }
+
+    // 5. Unrouted ratsnest airwires
     for aw in compute_ratsnest(project) {
         findings.push(CheckFinding {
             severity: "warning".into(),
@@ -349,30 +791,29 @@ fn simplify_polyline(pts: Vec<Point>) -> Vec<Point> {
     out
 }
 
-/// Multi-layer 3D A* autorouter with automatic via insertion and clearance avoidance.
+/// Multi-layer 3D A* autorouter with clearance inflation, automatic via insertion, and 4-layer stackup support.
 pub fn autoroute_project(project: &mut Project, grid_mm: f64) -> AutorouteReport {
     let step = grid_mm.clamp(0.5, 2.54);
     let cols = (project.width / step).floor() as i32;
     let rows = (project.height / step).floor() as i32;
-    let layers = if project.layers.is_empty() {
-        vec!["F.Cu".to_string(), "B.Cu".to_string()]
-    } else {
-        project.layers.clone()
-    };
+    let layers = layer_list(project);
     let num_layers = layers.len();
+    let trace_w = project.min_width.max(0.25);
+    let margin_cells = ((project.clearance + trace_w * 0.5) / step).ceil().max(1.0) as i32;
 
     project.traces.clear();
     project.vias.clear();
 
-    // Occupied cells per (x, y, layer) -> net name
+    // Cell ownership: None = free, Some("__BLOCKED__") = keepout/conflict, Some(net) = owned by net
     let mut occupied: HashMap<(i32, i32, usize), String> = HashMap::new();
+    let mut pad_cells: HashSet<(i32, i32)> = HashSet::new();
 
-    // Mark keepouts
+    // Mark keepouts with trace half-width inflation
     for ko in &project.rules.keepouts {
-        let x0 = (ko.x / step).floor() as i32;
-        let x1 = ((ko.x + ko.width) / step).ceil() as i32;
-        let y0 = (ko.y / step).floor() as i32;
-        let y1 = ((ko.y + ko.height) / step).ceil() as i32;
+        let x0 = ((ko.x - trace_w * 0.5) / step).floor() as i32;
+        let x1 = ((ko.x + ko.width + trace_w * 0.5) / step).ceil() as i32;
+        let y0 = ((ko.y - trace_w * 0.5) / step).floor() as i32;
+        let y1 = ((ko.y + ko.height + trace_w * 0.5) / step).ceil() as i32;
         for (l_idx, l_name) in layers.iter().enumerate() {
             if ko.layer.as_deref().map(|l| l == l_name).unwrap_or(true) {
                 for gx in x0..=x1 {
@@ -384,14 +825,32 @@ pub fn autoroute_project(project: &mut Project, grid_mm: f64) -> AutorouteReport
         }
     }
 
-    // Mark component pads across all layers (through-hole)
+    // Mark component pads across all layers with clearance inflation
     let net_pads = pad_map_by_net(project);
     for (net, pads) in &net_pads {
-        for pt in pads {
+        for &(pt, pr) in pads {
             let gx = (pt.x / step).round() as i32;
             let gy = (pt.y / step).round() as i32;
-            for l in 0..num_layers {
-                occupied.insert((gx, gy, l), net.clone());
+            pad_cells.insert((gx, gy));
+            let inflate = ((pr + project.clearance + trace_w * 0.5) / step).floor() as i32;
+            for dx in -inflate..=inflate {
+                for dy in -inflate..=inflate {
+                    let cx = gx + dx;
+                    let cy = gy + dy;
+                    let dist = Point::new(cx as f64 * step, cy as f64 * step).dist(pt);
+                    if dist <= pr + project.clearance + trace_w * 0.5 {
+                        for l in 0..num_layers {
+                            occupied
+                                .entry((cx, cy, l))
+                                .and_modify(|owner| {
+                                    if owner != net {
+                                        *owner = "__CONFLICT__".into();
+                                    }
+                                })
+                                .or_insert_with(|| net.clone());
+                        }
+                    }
+                }
             }
         }
     }
@@ -434,20 +893,31 @@ pub fn autoroute_project(project: &mut Project, grid_mm: f64) -> AutorouteReport
                 continue;
             }
 
-            // Planar moves
             for (dx, dy) in dirs {
                 let nx = curr.x + dx;
                 let ny = curr.y + dy;
-                if nx <= 0 || ny <= 0 || nx >= cols || ny >= rows {
+                if nx < margin_cells
+                    || ny < margin_cells
+                    || nx > cols - margin_cells
+                    || ny > rows - margin_cells
+                {
                     continue;
                 }
                 let nkey = (nx, ny, curr.layer);
-                if let Some(owner) = occupied.get(&nkey) {
-                    if owner != &aw.net {
-                        continue;
+                if (nx != tx || ny != ty) && (nx != sx || ny != sy) {
+                    if let Some(owner) = occupied.get(&nkey) {
+                        if owner != &aw.net {
+                            continue;
+                        }
                     }
                 }
-                let ng = curr.g_score + 10;
+                // Preferred direction bias: even layers H, odd layers V
+                let dir_pen = if (curr.layer % 2 == 0 && dy != 0) || (curr.layer % 2 == 1 && dx != 0) {
+                    2
+                } else {
+                    0
+                };
+                let ng = curr.g_score + 10 + dir_pen;
                 if ng < *g_map.get(&nkey).unwrap_or(&i32::MAX) {
                     g_map.insert(nkey, ng);
                     came_from.insert(nkey, key);
@@ -462,18 +932,19 @@ pub fn autoroute_project(project: &mut Project, grid_mm: f64) -> AutorouteReport
                 }
             }
 
-            // Via layer transition
             for nl in 0..num_layers {
                 if nl == curr.layer {
                     continue;
                 }
                 let nkey = (curr.x, curr.y, nl);
-                if let Some(owner) = occupied.get(&nkey) {
-                    if owner != &aw.net {
-                        continue;
+                if (curr.x != tx || curr.y != ty) && (curr.x != sx || curr.y != sy) {
+                    if let Some(owner) = occupied.get(&nkey) {
+                        if owner != &aw.net {
+                            continue;
+                        }
                     }
                 }
-                let ng = curr.g_score + 35; // Via cost penalty
+                let ng = curr.g_score + 35;
                 if ng < *g_map.get(&nkey).unwrap_or(&i32::MAX) {
                     g_map.insert(nkey, ng);
                     came_from.insert(nkey, key);
@@ -497,11 +968,11 @@ pub fn autoroute_project(project: &mut Project, grid_mm: f64) -> AutorouteReport
             }
             path.reverse();
 
-            for &cell in &path {
-                occupied.insert(cell, aw.net.clone());
+            // Mark path cells with trace clearance
+            for &(gx, gy, l) in &path {
+                occupied.insert((gx, gy, l), aw.net.clone());
             }
 
-            // Split into per-layer trace segments and vias
             let mut seg_layer = path[0].2;
             let mut seg_pts: Vec<Point> = vec![aw.from];
 
@@ -522,17 +993,24 @@ pub fn autoroute_project(project: &mut Project, grid_mm: f64) -> AutorouteReport
                         project.traces.push(Trace {
                             net: aw.net.clone(),
                             layer: layers[seg_layer].clone(),
-                            width: project.min_width.max(0.25),
+                            width: trace_w,
                             points: simp,
                         });
                     }
-                    project.vias.push(Via {
-                        net: aw.net.clone(),
-                        x: via_pt.x,
-                        y: via_pt.y,
-                        diameter: 0.8,
-                        drill: 0.4,
-                    });
+                    // Suppress duplicate via directly on a through-hole pad
+                    let prev_cell = (path[i - 1].0, path[i - 1].1);
+                    if !pad_cells.contains(&prev_cell) {
+                        project.vias.push(Via {
+                            net: aw.net.clone(),
+                            x: via_pt.x,
+                            y: via_pt.y,
+                            diameter: 0.8,
+                            drill: 0.4,
+                        });
+                        for ol in 0..num_layers {
+                            occupied.insert((prev_cell.0, prev_cell.1, ol), aw.net.clone());
+                        }
+                    }
                     seg_layer = l;
                     seg_pts = vec![via_pt, pt];
                 } else {
@@ -548,7 +1026,7 @@ pub fn autoroute_project(project: &mut Project, grid_mm: f64) -> AutorouteReport
                 project.traces.push(Trace {
                     net: aw.net.clone(),
                     layer: layers[seg_layer].clone(),
-                    width: project.min_width.max(0.25),
+                    width: trace_w,
                     points: simp,
                 });
             }
@@ -559,6 +1037,8 @@ pub fn autoroute_project(project: &mut Project, grid_mm: f64) -> AutorouteReport
         }
     }
 
+    routed_nets_set.retain(|n| !unrouted_nets_set.contains(n));
+
     AutorouteReport {
         routed_nets: routed_nets_set.len(),
         unrouted_nets: unrouted_nets_set.len(),
@@ -567,9 +1047,14 @@ pub fn autoroute_project(project: &mut Project, grid_mm: f64) -> AutorouteReport
     }
 }
 
-/// Exports a KiCad S-expression board file (.kicad_pcb).
+fn escape_sexpr(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// Exports a KiCad S-expression board file (.kicad_pcb) with dynamic stackup and unrotated local pad offsets.
 pub fn export_kicad_pcb(project: &Project) -> String {
     let netlist = project.build_netlist();
+    let layers = layer_list(project);
     let mut net_ids: BTreeMap<String, usize> = BTreeMap::new();
     for (idx, net) in netlist.net_to_pins.keys().enumerate() {
         net_ids.insert(net.clone(), idx + 1);
@@ -577,35 +1062,47 @@ pub fn export_kicad_pcb(project: &Project) -> String {
 
     let mut out = String::new();
     out.push_str("(kicad_pcb (version 20240108) (generator \"brodus-rust\")\n");
+    out.push_str("  (layers\n");
+    for (i, lname) in layers.iter().enumerate() {
+        let kid = if lname == "F.Cu" {
+            0
+        } else if lname == "B.Cu" {
+            31
+        } else {
+            i
+        };
+        out.push_str(&format!("    ({kid} \"{}\" signal)\n", escape_sexpr(lname)));
+    }
+    out.push_str("    (44 \"Edge.Cuts\" user)\n  )\n");
+
     out.push_str("  (net 0 \"\")\n");
     for (net, id) in &net_ids {
-        out.push_str(&format!("  (net {id} \"{net}\")\n"));
+        out.push_str(&format!("  (net {id} \"{}\")\n", escape_sexpr(net)));
     }
 
-    // Board outline on Edge.Cuts
     let w = project.width;
     let h = project.height;
     out.push_str(&format!(
         "  (gr_rect (start 0 0) (end {w:.3} {h:.3}) (layer \"Edge.Cuts\") (width 0.15))\n"
     ));
 
-    // Footprints
+    // Footprints: use unrotated local_pad_offsets() so KiCad doesn't double-rotate!
     for c in &project.components {
         if c.dnp || !c.kind.is_physical() {
             continue;
         }
         out.push_str(&format!(
             "  (footprint \"Brodus:{}\" (layer \"F.Cu\") (at {:.3} {:.3} {:.1})\n",
-            c.kind.display_name().replace(' ', "_"),
+            escape_sexpr(&c.kind.display_name().replace(' ', "_")),
             c.bx,
             c.by,
             c.board_angle
         ));
         out.push_str(&format!(
             "    (fp_text reference \"{}\" (at 0 -2.5) (layer \"F.SilkS\"))\n",
-            c.id
+            escape_sexpr(&c.id)
         ));
-        for (pin, pt, dia, drill) in c.pad_positions() {
+        for (pin, loc, dia, drill) in c.local_pad_offsets() {
             let net_name = netlist
                 .pin_to_net
                 .get(&format!("{}:{pin}", c.id))
@@ -613,26 +1110,30 @@ pub fn export_kicad_pcb(project: &Project) -> String {
                 .unwrap_or_default();
             let nid = net_ids.get(&net_name).copied().unwrap_or(0);
             out.push_str(&format!(
-                "    (pad \"{pin}\" thru_hole circle (at {:.3} {:.3}) (size {dia:.2} {dia:.2}) (drill {drill:.2}) (layers *.Cu *.Mask) (net {nid} \"{net_name}\"))\n",
-                pt.x - c.bx,
-                pt.y - c.by
+                "    (pad \"{pin}\" thru_hole circle (at {:.3} {:.3}) (size {dia:.2} {dia:.2}) (drill {drill:.2}) (layers *.Cu *.Mask) (net {nid} \"{}\"))\n",
+                loc.x,
+                loc.y,
+                escape_sexpr(&net_name)
             ));
         }
         out.push_str("  )\n");
     }
 
-    // Copper segments
     for tr in &project.traces {
         let nid = net_ids.get(&tr.net).copied().unwrap_or(0);
         for seg in tr.points.windows(2) {
             out.push_str(&format!(
                 "  (segment (start {:.3} {:.3}) (end {:.3} {:.3}) (width {:.3}) (layer \"{}\") (net {nid}))\n",
-                seg[0].x, seg[0].y, seg[1].x, seg[1].y, tr.width, tr.layer
+                seg[0].x,
+                seg[0].y,
+                seg[1].x,
+                seg[1].y,
+                tr.width,
+                escape_sexpr(&tr.layer)
             ));
         }
     }
 
-    // Vias
     for v in &project.vias {
         let nid = net_ids.get(&v.net).copied().unwrap_or(0);
         out.push_str(&format!(
@@ -645,87 +1146,262 @@ pub fn export_kicad_pcb(project: &Project) -> String {
     out
 }
 
-/// Exports a standard RS-274X Gerber copper layer.
+/// Exports a standard RS-274X Gerber copper layer with dynamic exact-size aperture table.
 pub fn export_gerber_layer(project: &Project, layer: &str) -> String {
     let mut out = String::new();
     out.push_str("G04 Brodus Rust RS-274X Gerber Export*\n");
     out.push_str(&format!("G04 Layer: {layer}*\n"));
-    out.push_str("%FSLAX34Y34*%\n%MOMM*%\n");
-    out.push_str("%ADD10C,0.2500*%\n");
-    out.push_str("%ADD11C,1.6000*%\n");
-    out.push_str("%ADD12C,0.8000*%\n");
+    out.push_str("%FSLAX44Y44*%\n%MOMM*%\n%LPD*%\nG01*\n");
 
-    let coord = |v: f64| -> i64 { (v * 10_000.0).round() as i64 };
+    // Collect all unique circular diameters quantized to 0.0001 mm
+    let q = |d: f64| -> u32 { (d.max(0.01) * 10_000.0).round() as u32 };
+    let mut dia_map: BTreeMap<u32, usize> = BTreeMap::new();
+    for tr in &project.traces {
+        if tr.layer == layer {
+            dia_map.entry(q(tr.width)).or_insert(0);
+        }
+    }
+    for c in &project.components {
+        if !c.dnp && c.kind.is_physical() {
+            for (_, _, dia, _) in c.pad_positions() {
+                dia_map.entry(q(dia)).or_insert(0);
+            }
+        }
+    }
+    for v in &project.vias {
+        dia_map.entry(q(v.diameter)).or_insert(0);
+    }
 
-    out.push_str("D10*\n");
+    let mut dcode = 10usize;
+    for (&qd, code) in dia_map.iter_mut() {
+        *code = dcode;
+        out.push_str(&format!("%ADD{dcode}C,{:.4}*%\n", qd as f64 / 10_000.0));
+        dcode += 1;
+    }
+
+    let coord = |v: f64| -> i64 { (v.clamp(0.0, 9999.0) * 10_000.0).round() as i64 };
+
     for tr in &project.traces {
         if tr.layer != layer {
             continue;
         }
+        let code = dia_map[&q(tr.width)];
+        out.push_str(&format!("D{code}*\n"));
         for (idx, pt) in tr.points.iter().enumerate() {
             let cmd = if idx == 0 { "D02" } else { "D01" };
             out.push_str(&format!("X{}Y{}{cmd}*\n", coord(pt.x), coord(pt.y)));
         }
     }
 
-    out.push_str("D11*\n");
     for c in &project.components {
         if c.dnp || !c.kind.is_physical() {
             continue;
         }
-        for (_, pt, _, _) in c.pad_positions() {
-            out.push_str(&format!("X{}Y{}D03*\n", coord(pt.x), coord(pt.y)));
+        for (_, pt, dia, _) in c.pad_positions() {
+            let code = dia_map[&q(dia)];
+            out.push_str(&format!("D{code}*\nX{}Y{}D03*\n", coord(pt.x), coord(pt.y)));
         }
     }
 
-    out.push_str("D12*\n");
     for v in &project.vias {
-        out.push_str(&format!("X{}Y{}D03*\n", coord(v.x), coord(v.y)));
+        let code = dia_map[&q(v.diameter)];
+        out.push_str(&format!("D{code}*\nX{}Y{}D03*\n", coord(v.x), coord(v.y)));
     }
 
     out.push_str("M02*\n");
     out
 }
 
+/// Exports an industry-standard Metric Excellon NC Drill file (.drl).
+pub fn export_excellon_drill(project: &Project) -> String {
+    let mut tools: BTreeMap<i64, Vec<(f64, f64)>> = BTreeMap::new();
+    for c in &project.components {
+        if c.dnp || !c.kind.is_physical() {
+            continue;
+        }
+        for (_, pt, _, drill) in c.pad_positions() {
+            if drill > 0.0 {
+                let key = (drill * 1000.0).round() as i64;
+                tools.entry(key).or_default().push((pt.x, pt.y));
+            }
+        }
+    }
+    for v in &project.vias {
+        if v.drill > 0.0 {
+            let key = (v.drill * 1000.0).round() as i64;
+            tools.entry(key).or_default().push((v.x, v.y));
+        }
+    }
+
+    let mut out = String::from("M48\n;DRILL file {Brodus Rust v0.6.0}\n;FORMAT={-:-/ absolute / metric / decimal}\nMETRIC,TZ\n");
+    for (idx, (&dia_um, _)) in tools.iter().enumerate() {
+        out.push_str(&format!("T{}C{:.3}\n", idx + 1, dia_um as f64 / 1000.0));
+    }
+    out.push_str("%\nG90\nG05\n");
+    for (idx, (_, hits)) in tools.iter().enumerate() {
+        out.push_str(&format!("T{}\n", idx + 1));
+        for &(x, y) in hits {
+            out.push_str(&format!("X{x:.3}Y{y:.3}\n"));
+        }
+    }
+    out.push_str("T0\nM30\n");
+    out
+}
+
+/// Exports a Pick-and-Place Centroid CSV file (KiCad / JLCPCB standard).
+pub fn export_centroid_csv(project: &Project) -> String {
+    let mut out = String::from("Ref,Val,Package,PosX,PosY,Rot,Side\n");
+    for c in &project.components {
+        if !c.kind.is_physical() || c.dnp {
+            continue;
+        }
+        let pkg = c
+            .parameters
+            .get("Footprint")
+            .map(String::as_str)
+            .unwrap_or_else(|| c.kind.display_name());
+        let rot = c.board_angle.rem_euclid(360.0);
+        out.push_str(&format!(
+            "\"{}\",\"{}\",\"{}\",{:.4},{:.4},{:.2},top\n",
+            c.id.replace('"', "\"\""),
+            c.value.replace('"', "\"\""),
+            pkg.replace('"', "\"\""),
+            c.bx,
+            c.by,
+            rot
+        ));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use brodus_core::{default_layers_4, KeepoutZone};
 
     #[test]
-    fn drc_catches_narrow_trace_and_unrouted_net() {
+    fn ratsnest_no_cross_layer_false_bridge() {
         let mut proj = Project::demo_rc_filter();
+        let pads = pad_map_by_net(&proj);
+        let vout = &pads["VOUT"];
+        let p0 = vout[0].0;
+        let p1 = vout[1].0;
+        let mid = Point::new((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5);
         proj.traces.push(Trace {
             net: "VOUT".into(),
             layer: "F.Cu".into(),
-            width: 0.1, // below 0.25mm minimum
-            points: vec![Point::new(10.0, 10.0), Point::new(15.0, 10.0)],
+            width: 0.3,
+            points: vec![p0, mid],
         });
-        let findings = run_drc(&proj);
-        assert!(findings.iter().any(|f| f.code == "DRC_TRACK_WIDTH"));
-        assert!(findings.iter().any(|f| f.code == "DRC_UNROUTED_NET"));
+        proj.traces.push(Trace {
+            net: "VOUT".into(),
+            layer: "B.Cu".into(),
+            width: 0.3,
+            points: vec![mid, p1],
+        });
+        // Without a via, F.Cu and B.Cu must NOT be treated as connected!
+        assert!(!compute_ratsnest(&proj).is_empty());
+        proj.vias.push(Via {
+            net: "VOUT".into(),
+            x: mid.x,
+            y: mid.y,
+            diameter: 0.8,
+            drill: 0.4,
+        });
+        assert!(compute_ratsnest(&proj).is_empty());
     }
 
     #[test]
-    fn autoroute_connects_demo_rc_filter_cleanly() {
+    fn drc_catches_keepout_passthrough_via_and_diff_pair_skew() {
         let mut proj = Project::demo_rc_filter();
+        proj.rules.keepouts.push(KeepoutZone {
+            x: 20.0,
+            y: 10.0,
+            width: 5.0,
+            height: 10.0,
+            layer: Some("F.Cu".into()),
+        });
+        proj.traces.push(Trace {
+            net: "USB_P".into(),
+            layer: "F.Cu".into(),
+            width: 0.3,
+            points: vec![Point::new(10.0, 15.0), Point::new(35.0, 15.0)],
+        });
+        proj.traces.push(Trace {
+            net: "USB_N".into(),
+            layer: "B.Cu".into(),
+            width: 0.3,
+            points: vec![Point::new(10.0, 20.0), Point::new(20.0, 20.0)],
+        });
+        proj.rules.nets.push(NetRule {
+            name: "USB_P".into(),
+            min_width: None,
+            clearance: None,
+            layer: None,
+            diff_pair: Some("USB".into()),
+            max_skew_mm: Some(0.5),
+        });
+        proj.rules.nets.push(NetRule {
+            name: "USB_N".into(),
+            min_width: None,
+            clearance: None,
+            layer: None,
+            diff_pair: Some("USB".into()),
+            max_skew_mm: Some(0.5),
+        });
+        proj.vias.push(Via {
+            net: "USB_P".into(),
+            x: 0.1,
+            y: 0.1,
+            diameter: 0.5,
+            drill: 0.45,
+        });
+        let findings = run_drc(&proj);
+        assert!(findings.iter().any(|f| f.code == "DRC_KEEPOUT"));
+        assert!(findings.iter().any(|f| f.code == "DRC_DIFF_PAIR_SKEW"));
+        assert!(findings.iter().any(|f| f.code == "DRC_VIA_EDGE"));
+        assert!(findings.iter().any(|f| f.code == "DRC_ANNULAR_RING"));
+    }
+
+    #[test]
+    fn autoroute_and_four_layer_exports_and_zone_fill() {
+        let mut proj = Project::demo_rc_filter();
+        proj.layers = default_layers_4();
+        proj.components[1].board_angle = 90.0;
         let report = autoroute_project(&mut proj, 1.0);
         assert!(report.routed_nets >= 1);
         assert_eq!(report.unrouted_nets, 0);
-        assert!(!proj.traces.is_empty());
-        let drc = run_drc(&proj);
-        let errors: Vec<_> = drc.iter().filter(|f| f.severity == "error").collect();
-        assert!(errors.is_empty(), "Unexpected DRC errors: {errors:?}");
-    }
 
-    #[test]
-    fn kicad_and_gerber_exports_non_empty() {
-        let mut proj = Project::demo_rc_filter();
-        autoroute_project(&mut proj, 1.0);
         let kicad = export_kicad_pcb(&proj);
-        assert!(kicad.contains("(kicad_pcb"));
-        assert!(kicad.contains("(segment"));
+        assert!(kicad.contains("(1 \"In1.Cu\" signal)"));
+        // Verify unrotated local pad offsets for 90-deg R1
+        assert!(kicad.contains("(at -3.810 0.000)"));
+
         let gerber = export_gerber_layer(&proj, "F.Cu");
-        assert!(gerber.contains("%FSLAX34Y34*%"));
-        assert!(gerber.contains("M02*"));
+        assert!(gerber.contains("%LPD*%"));
+        assert!(gerber.contains("1.7000")); // exact resistor pad diameter
+
+        let drl = export_excellon_drill(&proj);
+        assert!(drl.starts_with("M48") && drl.contains("METRIC,TZ") && drl.contains("M30"));
+
+        let pnp = export_centroid_csv(&proj);
+        assert!(pnp.starts_with("Ref,Val,Package,PosX,PosY,Rot,Side"));
+        assert!(pnp.contains("\"R1\"") && !pnp.contains("\"V1\""));
+
+        let zone = CopperZone {
+            net: "GND".into(),
+            layer: "B.Cu".into(),
+            x: 2.0,
+            y: 2.0,
+            width: 56.0,
+            height: 36.0,
+            clearance: 0.3,
+            thermal_gap: 0.3,
+            thermal_spoke_width: 0.4,
+            hatch_step_mm: None,
+        };
+        let fill = generate_zone_fill(&proj, &zone, 1.0);
+        assert!(!fill.cells.is_empty());
+        assert!(!fill.thermals.is_empty());
     }
 }

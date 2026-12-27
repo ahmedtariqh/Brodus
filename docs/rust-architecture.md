@@ -1,40 +1,22 @@
-# Brodus v0.5.0 — Native Rust EDA Architecture (REA Parity Foundation)
+# Brodus v0.6.0 — Native Rust EDA Architecture (Proteus VSM + Altium Designer REA Parity)
 
-Brodus v0.5.0 introduces a lightweight, high-performance, zero-runtime-overhead **Rust workspace** alongside the existing JavaScript/Node.js prototype (which remains intact with `npm test` passing).
+Brodus v0.6.0 delivers a lightweight, high-performance, cross-platform **Rust EDA workspace** alongside the existing JavaScript/Node.js suite (which remains 100% intact with `npm test` passing).
 
-## REA Evidence-Gated Methodology
-Following the [Reverse Engineer Anything (REA)](https://github.com/morluto/rea/blob/main/.agents/skills/reverse-engineer-anything/SKILL.md) workflow, every subsystem is built against deterministic, verifiable golden fixtures rather than unchecked claims:
+## REA Evidence-Gated Capability Matrix
+Every subsystem is audited and verified against deterministic golden fixtures following the [Reverse Engineer Anything (REA)](https://github.com/morluto/rea/blob/main/.agents/skills/reverse-engineer-anything/SKILL.md) methodology:
 
-| Target Capability (Proteus / Altium) | Rust Crate | Verification / Golden Fixture |
+| Target Capability (Proteus VSM / Altium Designer) | Rust Crate | Verified Golden Fixtures & Tests |
 | :--- | :--- | :--- |
-| Multi-sheet Schematic, Netlist, ERC, BOM, SPICE | `brodus-core` | Engineering value parser, Union-Find netlist extraction, ERC rule checks |
-| Nonlinear SPICE (Diodes, MOSFETs, DC/AC/Transient) | `brodus-sim` | Silicon diode forward drop (~0.68 V), RC `-3.01 dB` cutoff at $f_c = \frac{1}{2\pi RC}$, transient pulse peak, DC voltage divider |
-| Proteus VSM-style Virtual MCU Co-Simulation | `brodus-sim::mcu` | Virtual AVR core (`DDRB`/`PORTB`/`PINB`, UART TX, A/D-D/A bridges) emitting `BRODUS\n` and toggling `PORTB.0` |
-| Altium-style Multi-Layer PCB DRC & 3D Autorouter | `brodus-pcb` | Track width, edge clearance, keepouts, segment-to-segment clearance, Prim's MST ratsnest, 3D A* router with automatic vias, KiCad `.kicad_pcb` & Gerber RS-274X export |
-| Native AI/Automation MCP Connector | `brodus-mcp` | JSON-RPC 2.0 stdio server exposing 15 EDA, ERC/DRC, autoroute, SPICE, MCU, and export tools |
-| Native Cross-Platform Desktop Workbench | `brodus-app` | Single-binary `eframe`/`egui` app (Schematic, PCB Layout, Oscilloscope + MCU Console, Manufacturing) for Linux, Windows, and macOS |
+| Multi-sheet Schematic, Netlist Label Merging, ERC, BOM, SPICE | `brodus-core` | Strict engineering value parser, Union-Find netlist with label merging, unrotated local pad offsets, ERC |
+| Nonlinear SPICE (Diodes, Ebers-Moll NPN BJT, NMOS, Op-Amp, Logic Gates, DC/AC/Transient/Sweep) | `brodus-sim` | Silicon diode forward drop, DC-linearized AC diode small-signal, RC `-3.01 dB` cutoff, NPN CE bias, Inverting Op-Amp `-2.0 V`, DC resistor sweep |
+| Proteus VSM Real Intel HEX AVR8 Core + Mixed-Signal Co-Simulation | `brodus-sim::ihex`, `brodus-sim::mcu` | Checksum-verified Intel HEX loader + 16-bit AVR8 ISA (`LDI`/`OUT`/`IN`/`EOR`/`ADD`/`SUBI`/`CPI`/`BRNE`/`RJMP`/`SBI`/`CBI`/`LDS`/`STS`), Norton 25 Ω D/A + CMOS Schmitt A/D bridge |
+| Altium-style 4-Layer PCB, Copper Pour, Diff-Pair Skew DRC, 3D A* Autorouter, Manufacturing Exports | `brodus-pcb` | Layer-aware copper connectivity, pad/trace/via/keepout/diff-pair skew DRC, obstacle-inflated 3D A* autorouter, GND copper pour with thermal reliefs, KiCad `.kicad_pcb` (4-layer, no double-rotation), dynamic-aperture RS-274X Gerber, Excellon `.drl`, Pick-and-Place Centroid `.csv` |
+| Native Dual-Framing MCP Server (24 Tools) | `brodus-mcp` | Auto-detected `Content-Length` + NDJSON JSON-RPC 2.0 transport, strict `-32700`/`-32600`/`-32601` error codes, full editing/sim/PCB/export toolset |
+| Native Desktop Workbench + Interactive 3D PCB Viewer | `brodus-app` | Interactive Schematic & PCB drag/wire/rotate/delete/zoom/pan, Parts Palette, Undo/Redo stack, pure-Rust 3D orbit PCB viewer, live Intel HEX MCU console |
 
 ## Quick Start
-
 ```bash
-# Run all Rust unit & golden-fixture tests
 cargo test --workspace
-
-# Launch the native desktop EDA workbench
 cargo run --release -p brodus-app
-
-# Run the native MCP stdio server
 cargo run --release -p brodus-mcp
-```
-
-## MCP Client Configuration
-```json
-{
-  "mcpServers": {
-    "brodus-rust": {
-      "command": "/path/to/brodus-mcp",
-      "args": []
-    }
-  }
-}
 ```
