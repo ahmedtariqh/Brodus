@@ -969,14 +969,14 @@ mod tests {
             "jsonrpc":"2.0","id":11,"method":"tools/call",
             "params":{"name":"sim_mcu_multi","arguments":{"arch":"arm_cortex_m","duration_s":0.0002}}
         })).unwrap();
-        assert!(arm["result"]["content"][0]["text"].as_str().unwrap().contains("ARM\n"));
+        assert!(arm["result"]["content"][0]["text"].as_str().unwrap().contains("ARM\\n"));
 
         // 2. Live step with ESP32-C3 RV32I
         let step = handle_request(&mut state, &json!({
             "jsonrpc":"2.0","id":12,"method":"tools/call",
             "params":{"name":"sim_live_step","arguments":{"reset":true,"arch":"esp32_rv32","delta_us":200.0}}
         })).unwrap();
-        assert!(step["result"]["content"][0]["text"].as_str().unwrap().contains("ESP\n"));
+        assert!(step["result"]["content"][0]["text"].as_str().unwrap().contains("ESP\\n"));
 
         // 3. Push-and-shove route
         let shove = handle_request(&mut state, &json!({
