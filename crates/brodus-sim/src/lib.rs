@@ -211,7 +211,7 @@ fn compile(project: &Project) -> Result<CompiledCircuit, SimError> {
                 elems.push(CompiledElem::Diode {
                     n1,
                     n2,
-                    is: 1e-17,
+                    is: 1e-16,
                     n_ideality: 2.2,
                     led_id: Some(c.id.clone()),
                 });
@@ -507,7 +507,7 @@ fn pulse_voltage(v_hi: f64, t: f64) -> f64 {
 
 /// Smooth exponential junction model with C1 linear continuation above v_crit (prevents overflow & kinks).
 fn junction_iv(v: f64, is: f64, nvt: f64) -> (f64, f64) {
-    let v_crit = 0.85;
+    let v_crit = (0.85 * (nvt / VT)).max(0.85);
     if v <= v_crit {
         let e = (v.max(-5.0) / nvt).exp();
         let i = is * (e - 1.0);
