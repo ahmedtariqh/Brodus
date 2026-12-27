@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 use brodus_core::{Component, ComponentKind, CopperZone, Point, Project, Wire};
 use brodus_pcb::{
     autoroute_project, export_centroid_csv, export_excellon_drill, export_gerber_layer,

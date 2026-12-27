@@ -353,9 +353,9 @@ impl RegPanelState {
                     Color32::from_rgb(24, 30, 42)
                 };
                 let border = if writable {
-                    Stroke::new(1.4, accent)
+                    Stroke::new(1.4_f32, accent)
                 } else {
-                    Stroke::new(1.0, Color32::from_rgb(75, 85, 99))
+                    Stroke::new(1.0_f32, Color32::from_rgb(75, 85, 99))
                 };
 
                 painter.rect_filled(anim_tile, 4.0, fill);
@@ -378,7 +378,7 @@ impl RegPanelState {
                         Pos2::new(base_tile.min.x + 2.0, base_tile.max.y + 4.0),
                         Pos2::new(base_tile.max.x - 2.0, base_tile.max.y + 4.0),
                     ],
-                    Stroke::new(2.5, accent),
+                    Stroke::new(2.5_f32, accent),
                 );
 
                 let id = ui.make_persistent_id(("reg_bit", active_reg.addr, bit));
