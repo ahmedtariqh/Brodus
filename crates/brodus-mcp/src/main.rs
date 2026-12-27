@@ -1334,7 +1334,7 @@ mod tests {
             "jsonrpc":"2.0","id":24,"method":"tools/call",
             "params":{"name":"ide_build","arguments":{}}
         })).unwrap();
-        assert!(bld["result"]["content"][0]["text"].as_str().unwrap().contains(""ok": true"));
+        assert!(bld["result"]["content"][0]["text"].as_str().unwrap().contains(r#""ok": true"#));
 
         // Datasheet lookup
         let ds = handle_request(&mut state, &json!({
