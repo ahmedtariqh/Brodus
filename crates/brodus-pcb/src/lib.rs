@@ -1852,7 +1852,7 @@ mod tests {
             }],
             vias: vec![],
             zones: vec![],
-            rules: DesignRules::default(),
+            rules: brodus_core::DesignRules::default(),
         };
         let req = ShoveRequest {
             net: "SIG_A".into(),
@@ -1892,7 +1892,7 @@ mod tests {
             }],
             vias: vec![],
             zones: vec![],
-            rules: DesignRules {
+            rules: brodus_core::DesignRules {
                 nets: vec![],
                 keepouts: vec![KeepoutZone {
                     layer: Some("F.Cu".into()),

@@ -10,7 +10,7 @@ use brodus_pcb::{
 use brodus_sim::mcu::{McuCore, McuSimResult};
 use brodus_sim::mcu_multi::{McuArch, MultiMcu};
 use brodus_sim::{
-    simulate_ac, simulate_dc, simulate_mixed_signal, simulate_mixed_signal_multi,
+    simulate_ac, simulate_dc, simulate_mixed_signal,
     simulate_transient, AcResult, DcResult, MixedSignalResult, MixedSignalSession, TransientResult,
 };
 use std::collections::VecDeque;
@@ -251,7 +251,7 @@ fn hit_test_3d_button(pointer: Pos2, buttons: &[(String, Pos2, f32)]) -> Option<
 
 #[derive(Clone, Debug)]
 struct ProbeSample {
-    t_s: f64,
+    _t_s: f64,
     values: BTreeMap<String, f64>,
 }
 
@@ -350,7 +350,7 @@ impl LiveSimEngine {
                 self.led_currents_a = sess.led_currents();
                 self.node_voltages = voltages.clone();
                 self.scope_ring.push_back(ProbeSample {
-                    t_s: sess.t_s,
+                    _t_s: sess.t_s,
                     values: voltages,
                 });
                 if self.scope_ring.len() > 240 {
