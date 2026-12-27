@@ -1540,6 +1540,7 @@ X1 VIN VMID VDIV
 
     #[test]
     fn register_bidirectional_arm_avr_pic_esp32() {
+        use crate::mcu_multi::McuArch;
         use crate::registers::{find_register, generate_register_code, registers_for_arch};
 
         // ARM Cortex-M
