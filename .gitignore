@@ -1,7 +1,7 @@
-node_modules/
+target/
 dist/
-*.kicad_prl
-
-# Rust build artifacts
-/target
-Cargo.lock
+node_modules/
+*.log
+.DS_Store
+ai_config.json
+*.local.json

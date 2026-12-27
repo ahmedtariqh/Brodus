@@ -8,5 +8,7 @@ license.workspace = true
 brodus-core = { path = "../brodus-core" }
 brodus-sim = { path = "../brodus-sim" }
 brodus-pcb = { path = "../brodus-pcb" }
+brodus-ide = { path = "../brodus-ide" }
+brodus-ai = { path = "../brodus-ai" }
 serde.workspace = true
 serde_json.workspace = true

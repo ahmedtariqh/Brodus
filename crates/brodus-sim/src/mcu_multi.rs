@@ -190,6 +190,7 @@ pub struct ArmThumbCore {
     pub ticks: u64,
     pub clock_hz: f64,
     pub vdd: f64,
+    pub shadow_regs: BTreeMap<u32, u32>,
 }
 
 impl ArmThumbCore {
@@ -217,6 +218,7 @@ impl ArmThumbCore {
             ticks: 0,
             clock_hz: clock_hz.max(1.0),
             vdd: 3.3,
+            shadow_regs: BTreeMap::new(),
         })
     }
 
@@ -410,6 +412,7 @@ pub struct Pic14Core {
     pub ticks: u64,
     pub clock_hz: f64,
     pub vdd: f64,
+    pub shadow_regs: BTreeMap<u32, u32>,
 }
 
 impl Pic14Core {
@@ -583,6 +586,7 @@ pub struct Rv32Core {
     pub ticks: u64,
     pub clock_hz: f64,
     pub vdd: f64,
+    pub shadow_regs: BTreeMap<u32, u32>,
 }
 
 impl Rv32Core {
@@ -607,6 +611,7 @@ impl Rv32Core {
             ticks: 0,
             clock_hz: clock_hz.max(1.0),
             vdd: 3.3,
+            shadow_regs: BTreeMap::new(),
         })
     }
 
@@ -783,6 +788,7 @@ pub struct ScriptMcuCore {
     pub clock_hz: f64,
     pub vdd: f64,
     pub vars: BTreeMap<String, i64>,
+    pub shadow_regs: BTreeMap<u32, u32>,
 }
 
 impl ScriptMcuCore {
@@ -836,6 +842,7 @@ impl ScriptMcuCore {
             clock_hz: clock_hz.max(1.0),
             vdd: arch.vdd(),
             vars: BTreeMap::new(),
+            shadow_regs: BTreeMap::new(),
         })
     }
 
@@ -1204,6 +1211,130 @@ impl MultiMcu {
 
     pub fn uart_string(&self) -> String {
         String::from_utf8_lossy(self.uart_bytes()).into_owned()
+    }
+
+
+    /// Side-effect-free live register read for the Animated Register Configurator & MCP tools.
+    pub fn peek_register(&self, addr: u32) -> u32 {
+        let arch = self.arch();
+        let default_reset = crate::registers::registers_for_arch(arch)
+            .iter()
+            .find(|r| r.addr == addr)
+            .map(|r| r.reset_value)
+            .unwrap_or(0);
+        match self {
+            Self::ArmCortexM(c) => match addr {
+                ArmThumbCore::GPIOA_MODER => c.gpioa_moder,
+                ArmThumbCore::GPIOA_IDR => c.gpioa_idr as u32,
+                ArmThumbCore::GPIOA_ODR => c.gpioa_odr,
+                ArmThumbCore::USART1_DR => c.uart_tx.last().copied().unwrap_or(0) as u32,
+                _ => c.shadow_regs.get(&addr).copied().unwrap_or(default_reset),
+            },
+            Self::Avr8(c) => match addr {
+                0x23 => (c.port_b & c.ddr_b) as u32 | (c.pin_b_ext & !c.ddr_b) as u32,
+                0x24 => c.ddr_b as u32,
+                0x25 => c.port_b as u32,
+                _ => c.shadow_regs.get(&addr).copied().unwrap_or(default_reset),
+            },
+            Self::Arduino(c) => match addr {
+                0x23 => (c.port & c.ddr) as u32 | (c.pin_in & !c.ddr) as u32,
+                0x24 => c.ddr as u32,
+                0x25 => c.port as u32,
+                _ => c.shadow_regs.get(&addr).copied().unwrap_or(default_reset),
+            },
+            Self::Pic14(c) => {
+                if (addr as usize) < c.ram.len() {
+                    match addr {
+                        0x03 => c.ram[Pic14Core::STATUS] as u32,
+                        0x06 => {
+                            let tris = c.ram[Pic14Core::TRISB];
+                            ((c.ram[Pic14Core::PORTB] & !tris) | (c.pin_b_ext & tris)) as u32
+                        }
+                        0x86 => c.ram[Pic14Core::TRISB] as u32,
+                        0x19 => c.uart_tx.last().copied().unwrap_or(0) as u32,
+                        _ => c
+                            .shadow_regs
+                            .get(&addr)
+                            .copied()
+                            .unwrap_or(default_reset),
+                    }
+                } else {
+                    c.shadow_regs.get(&addr).copied().unwrap_or(default_reset)
+                }
+            }
+            Self::Esp32Rv32(c) => match addr {
+                Rv32Core::GPIO_OUT_REG => c.gpio_out,
+                Rv32Core::GPIO_ENABLE_REG => c.gpio_enable,
+                Rv32Core::GPIO_IN_REG => c.gpio_in as u32,
+                Rv32Core::UART0_FIFO_REG => c.uart_tx.last().copied().unwrap_or(0) as u32,
+                _ => c.shadow_regs.get(&addr).copied().unwrap_or(default_reset),
+            },
+            Self::EspIdf(c) => match addr {
+                0x6000_4004 => c.port as u32,
+                0x6000_4020 => c.ddr as u32,
+                0x6000_403C => c.pin_in as u32,
+                0x6000_0000 => c.uart_tx.last().copied().unwrap_or(0) as u32,
+                _ => c.shadow_regs.get(&addr).copied().unwrap_or(default_reset),
+            },
+        }
+    }
+
+    /// Bidirectional live register write: immediately updates MCU GPIO/UART peripherals & 3D pins.
+    pub fn write_register(&mut self, addr: u32, val: u32) {
+        match self {
+            Self::ArmCortexM(c) => match addr {
+                ArmThumbCore::GPIOA_MODER => c.gpioa_moder = val,
+                ArmThumbCore::GPIOA_ODR => c.gpioa_odr = val & 0xFFFF,
+                ArmThumbCore::GPIOA_IDR => {} // Read-only input data register
+                ArmThumbCore::USART1_DR => c.uart_tx.push((val & 0xFF) as u8),
+                _ => {
+                    c.shadow_regs.insert(addr, val);
+                }
+            },
+            Self::Avr8(c) => match addr {
+                0x23 => c.port_b ^= (val & 0xFF) as u8, // ATmega328P PINB write-1 toggles PORTB
+                0x24 => c.ddr_b = (val & 0xFF) as u8,
+                0x25 => c.port_b = (val & 0xFF) as u8,
+                _ => {
+                    c.shadow_regs.insert(addr, val & 0xFF);
+                }
+            },
+            Self::Arduino(c) => match addr {
+                0x23 => c.port ^= (val & 0xFF) as u8,
+                0x24 => c.ddr = (val & 0xFF) as u8,
+                0x25 => c.port = (val & 0xFF) as u8,
+                _ => {
+                    c.shadow_regs.insert(addr, val & 0xFF);
+                }
+            },
+            Self::Pic14(c) => match addr {
+                0x03 => c.ram[Pic14Core::STATUS] = (val & 0xFF) as u8,
+                0x06 => c.ram[Pic14Core::PORTB] = (val & 0xFF) as u8,
+                0x86 => c.ram[Pic14Core::TRISB] = (val & 0xFF) as u8,
+                0x19 => c.uart_tx.push((val & 0xFF) as u8),
+                _ => {
+                    c.shadow_regs.insert(addr, val & 0xFF);
+                }
+            },
+            Self::Esp32Rv32(c) => match addr {
+                Rv32Core::GPIO_OUT_REG => c.gpio_out = val,
+                Rv32Core::GPIO_ENABLE_REG => c.gpio_enable = val,
+                Rv32Core::GPIO_IN_REG => {} // Read-only
+                Rv32Core::UART0_FIFO_REG => c.uart_tx.push((val & 0xFF) as u8),
+                _ => {
+                    c.shadow_regs.insert(addr, val);
+                }
+            },
+            Self::EspIdf(c) => match addr {
+                0x6000_4004 => c.port = (val & 0xFF) as u8,
+                0x6000_4020 => c.ddr = (val & 0xFF) as u8,
+                0x6000_403C => {} // Read-only
+                0x6000_0000 => c.uart_tx.push((val & 0xFF) as u8),
+                _ => {
+                    c.shadow_regs.insert(addr, val);
+                }
+            },
+        }
     }
 
     pub fn run_standalone(&mut self, cycles: usize, sample_every: usize) -> McuSimResult {

@@ -1,3 +1,4 @@
+mod panels;
 use brodus_core::{
     default_layers, default_layers_4, CheckFinding, Component, ComponentKind, CopperZone, Project,
     Wire,
@@ -8,7 +9,12 @@ use brodus_pcb::{
     FilledZone, RatsnestAirwire,
 };
 use brodus_sim::mcu::{McuCore, McuSimResult};
+use brodus_ai::{AiCommand, AiEvent, ChatMessage, ChatRole, ToolCall, ToolResult};
+use brodus_ide::{build_project, check_project, run_tests, scaffold_project, LibraryRegistry, LibrarySpec};
 use brodus_sim::mcu_multi::{McuArch, MultiMcu};
+use brodus_sim::registers::{find_register, generate_register_code, registers_for_arch};
+use panels::{AiPanelState, IdePanelState, RegPanelState};
+use serde_json::{json, Value};
 use brodus_sim::{
     simulate_ac, simulate_dc, simulate_mixed_signal,
     simulate_transient, AcResult, DcResult, MixedSignalResult, MixedSignalSession, TransientResult,
@@ -24,6 +30,8 @@ enum Tab {
     Pcb,
     Pcb3D,
     Simulation,
+    Registers,
+    EmbeddedIde,
     Manufacturing,
 }
 
@@ -324,6 +332,11 @@ impl LiveSimEngine {
         }
     }
 
+    fn switch_arch(&mut self, arch: McuArch, project: &Project) {
+        self.arch = arch;
+        self.reset(project, arch.default_program());
+    }
+
     fn toggle_button(&mut self, comp_id: &str) {
         let entry = self.button_states.entry(comp_id.to_string()).or_insert(false);
         *entry = !*entry;
@@ -418,6 +431,9 @@ struct BrodusApp {
     cached_export: (usize, u64, String),
     json_import_status: String,
     live_sim: LiveSimEngine,
+    reg_panel: RegPanelState,
+    ide_panel: IdePanelState,
+    ai_panel: AiPanelState,
 }
 
 impl Default for BrodusApp {
@@ -457,6 +473,9 @@ impl Default for BrodusApp {
             cached_export: (99, 0, String::new()),
             json_import_status: String::new(),
             live_sim: LiveSimEngine::default(),
+            reg_panel: RegPanelState::default(),
+            ide_panel: IdePanelState::default(),
+            ai_panel: AiPanelState::default(),
         };
         app.on_project_changed(true);
         app
@@ -1538,13 +1557,324 @@ impl BrodusApp {
             );
         });
     }
+
+    fn ai_context_snapshot(&self) -> String {
+        let tab_name = match self.tab {
+            Tab::Schematic => "Schematic",
+            Tab::Pcb => "PCB Layout",
+            Tab::Pcb3D => "Live 3D PCB",
+            Tab::Simulation => "Simulation & MCU",
+            Tab::Registers => "Animated Registers",
+            Tab::EmbeddedIde => "PlatformIO Embedded IDE",
+            Tab::Manufacturing => "Manufacturing",
+        };
+        format!(
+            "- Project: {} ({} components, {} wires, {} traces, {} ERC, {} DRC)\n             - Active Tab: {}\n             - Live 3D Sim: {} (playing={}, ticks={}, UART={:?})\n             - IDE Project: {} [env:{}] (active file: {})",
+            self.project.title,
+            self.project.components.len(),
+            self.project.wires.len(),
+            self.project.traces.len(),
+            self.erc.len(),
+            self.drc.len(),
+            tab_name,
+            self.live_sim.arch.display_name(),
+            self.live_sim.playing,
+            self.live_sim.mcu.as_ref().map(|m| m.ticks()).unwrap_or(0),
+            self.live_sim.mcu.as_ref().map(|m| m.uart_string()).unwrap_or_default(),
+            self.ide_panel.project.name,
+            self.ide_panel.project.active_env,
+            self.ide_panel.active_file
+        )
+    }
+
+    fn execute_ai_tool(&mut self, call: &ToolCall) -> ToolResult {
+        let res: Result<Value, String> = match call.name.as_str() {
+            "project_inspect" => Ok(json!({
+                "title": self.project.title,
+                "components": self.project.components.iter().map(|c| json!({"id": c.id, "kind": c.kind.display_name(), "value": c.value})).collect::<Vec<_>>(),
+                "wires": self.project.wires.len(),
+                "traces": self.project.traces.len(),
+                "erc_count": self.erc.len(),
+                "drc_count": self.drc.len(),
+                "active_mcu": self.live_sim.arch.display_name(),
+                "ide_env": self.ide_panel.project.active_env,
+            })),
+            "project_load_demo" => {
+                let demo = call.arguments.get("demo").and_then(|v| v.as_str()).unwrap_or("mcu_3d_live");
+                let proj = match demo {
+                    "rc_filter" => Project::demo_rc_filter(),
+                    "diode_rectifier" => Project::demo_diode_rectifier(),
+                    "opamp_inverter" => Project::demo_opamp_inverter(),
+                    "mcu_blink_rc" => Project::demo_mcu_blink_rc(),
+                    "mosfet_switch" => Project::demo_mosfet_switch(),
+                    _ => Project::demo_mcu_3d_live(),
+                };
+                self.load_demo(proj);
+                Ok(json!({ "loaded": demo, "components": self.project.components.len() }))
+            }
+            "component_add" => {
+                let id = call.arguments.get("id").and_then(|v| v.as_str()).unwrap_or("U99").to_string();
+                let kind_str = call.arguments.get("kind").and_then(|v| v.as_str()).unwrap_or("resistor");
+                let kind = match kind_str.to_ascii_lowercase().as_str() {
+                    "r" | "resistor" => ComponentKind::Resistor,
+                    "c" | "capacitor" => ComponentKind::Capacitor,
+                    "l" | "inductor" => ComponentKind::Inductor,
+                    "d" | "diode" => ComponentKind::Diode,
+                    "led" => ComponentKind::Led,
+                    "sw" | "push_button" | "button" => ComponentKind::PushButton,
+                    "bjt" | "bjt_npn" | "npn" => ComponentKind::BjtNpn,
+                    "mosfet" | "mosfet_n" | "nmos" => ComponentKind::MosfetN,
+                    "mosfet_p" | "pmos" => ComponentKind::MosfetP,
+                    "opamp" => ComponentKind::OpAmp,
+                    "mcu" => ComponentKind::Mcu,
+                    "vsource" | "v" => ComponentKind::VSource,
+                    "pulse" => ComponentKind::PulseSource,
+                    "gnd" | "ground" => ComponentKind::Ground,
+                    _ => ComponentKind::Resistor,
+                };
+                let value = call.arguments.get("value").and_then(|v| v.as_str()).unwrap_or("1k").to_string();
+                let x = call.arguments.get("x").and_then(|v| v.as_f64()).unwrap_or(200.0);
+                let y = call.arguments.get("y").and_then(|v| v.as_f64()).unwrap_or(160.0);
+                let mut comp = Component::new(id.clone(), kind, value.clone(), x, y);
+                comp.bx = (x * 0.15).clamp(8.0, self.project.width - 8.0);
+                comp.by = (y * 0.15).clamp(8.0, self.project.height - 8.0);
+                self.history.push(self.project.clone());
+                self.project.components.push(comp);
+                self.on_project_changed(false);
+                Ok(json!({ "added": id, "kind": kind.display_name(), "value": value }))
+            }
+            "wire_add" => {
+                let from = call.arguments.get("from").and_then(|v| v.as_str()).ok_or("Missing 'from'")?.to_string();
+                let to = call.arguments.get("to").and_then(|v| v.as_str()).ok_or("Missing 'to'")?.to_string();
+                let net = call.arguments.get("net").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                self.history.push(self.project.clone());
+                self.project.wires.push(Wire { from: from.clone(), to: to.clone(), net: net.clone() });
+                self.on_project_changed(false);
+                Ok(json!({ "connected": format!("{from} -> {to}"), "net": net }))
+            }
+            "sim_run_dc" => {
+                let dc = simulate_dc(&self.project).map_err(|e| e.to_string())?;
+                self.dc_res = Some(dc.clone());
+                Ok(json!({ "iterations": dc.iterations, "node_voltages": dc.node_voltages }))
+            }
+            "sim_live_control" => {
+                let action = call.arguments.get("action").and_then(|v| v.as_str()).unwrap_or("play");
+                match action {
+                    "play" => { self.live_sim.playing = true; self.tab = Tab::Pcb3D; }
+                    "pause" => { self.live_sim.playing = false; }
+                    "step" => {
+                        self.live_sim.step_once();
+                    }
+                    "reset" => { self.live_sim.reset(&self.project, &self.hex_editor); }
+                    "switch_mcu" => {
+                        let arch_str = call.arguments.get("arch").and_then(|v| v.as_str()).unwrap_or("arm_cortex_m");
+                        let arch = McuArch::from_name(arch_str)?;
+                        self.live_sim.switch_arch(arch, &self.project);
+                    }
+                    "toggle_button" => {
+                        let btn = call.arguments.get("button_id").and_then(|v| v.as_str()).unwrap_or("SW1");
+                        self.live_sim.toggle_button(btn);
+                    }
+                    other => return ToolResult { call_id: call.id.clone(), name: call.name.clone(), output: json!({"error": format!("Unknown action '{other}'")}), is_error: true },
+                }
+                Ok(json!({
+                    "action": action,
+                    "arch": self.live_sim.arch.display_name(),
+                    "playing": self.live_sim.playing,
+                    "gpio_out": self.live_sim.mcu.as_ref().map(|m| m.gpio_out()).unwrap_or(0),
+                    "uart": self.live_sim.mcu.as_ref().map(|m| m.uart_string()).unwrap_or_default(),
+                }))
+            }
+            "pcb_autoroute_and_drc" => {
+                let autoroute = call.arguments.get("autoroute").and_then(|v| v.as_bool()).unwrap_or(true);
+                if autoroute {
+                    self.history.push(self.project.clone());
+                    self.last_route = Some(autoroute_project(&mut self.project, 1.0));
+                }
+                self.on_project_changed(false);
+                Ok(json!({
+                    "drc_findings": self.drc.len(),
+                    "traces": self.project.traces.len(),
+                    "routed_nets": self.last_route.as_ref().map(|r| r.routed_nets).unwrap_or(0),
+                }))
+            }
+            "reg_list" => {
+                let arch = self.live_sim.arch;
+                let regs: Vec<Value> = registers_for_arch(arch)
+                    .iter()
+                    .map(|r| {
+                        let val = self.live_sim.mcu.as_ref().map(|m| m.peek_register(r.addr)).unwrap_or(r.reset_value);
+                        json!({"name": r.name, "addr": format!("0x{:08X}", r.addr), "hex": format!("0x{:08X}", val), "category": r.category.label()})
+                    })
+                    .collect();
+                Ok(json!({ "arch": arch.display_name(), "registers": regs }))
+            }
+            "reg_write" => {
+                let target = call.arguments.get("target").and_then(|v| v.as_str()).ok_or("Missing 'target'")?;
+                let val = call.arguments.get("value").and_then(|v| v.as_u64()).ok_or("Missing 'value'")? as u32;
+                let arch = self.live_sim.arch;
+                let reg = find_register(arch, target).ok_or_else(|| format!("Register '{target}' not found for {}", arch.display_name()))?;
+                if let Some(mcu) = &mut self.live_sim.mcu {
+                    mcu.write_register(reg.addr, val);
+                }
+                self.live_sim.step_once();
+                let mut code_opt = None;
+                if call.arguments.get("inject_code").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    let snippet = generate_register_code(arch, reg, val);
+                    self.ide_panel.insert_code_snippet(&snippet);
+                    code_opt = Some(snippet);
+                }
+                Ok(json!({
+                    "register": reg.name,
+                    "new_hex": format!("0x{:08X}", self.live_sim.mcu.as_ref().map(|m| m.peek_register(reg.addr)).unwrap_or(0)),
+                    "gpio_out": self.live_sim.mcu.as_ref().map(|m| m.gpio_out()).unwrap_or(0),
+                    "injected_code": code_opt,
+                }))
+            }
+            "ide_action" => {
+                let action = call.arguments.get("action").and_then(|v| v.as_str()).unwrap_or("build");
+                match action {
+                    "init_board" => {
+                        let board = call.arguments.get("board").and_then(|v| v.as_str()).unwrap_or("disco_f407vg");
+                        let fw = call.arguments.get("framework").and_then(|v| v.as_str());
+                        let proj = scaffold_project(&self.ide_panel.project.name, board, fw, Some(115200))?;
+                        self.ide_panel.active_file = if proj.files.contains_key("src/main.cpp") { "src/main.cpp".into() } else { "src/main.c".into() };
+                        self.ide_panel.project = proj;
+                        self.tab = Tab::EmbeddedIde;
+                        Ok(json!({ "initialized_board": board, "env": self.ide_panel.project.active_env }))
+                    }
+                    "build" => {
+                        let b = build_project(&self.ide_panel.project, None);
+                        self.ide_panel.last_build = Some(b.clone());
+                        Ok(serde_json::to_value(&b).map_err(|e| e.to_string())?)
+                    }
+                    "check" => {
+                        let findings = check_project(&self.ide_panel.project);
+                        self.ide_panel.check_findings = findings.clone();
+                        Ok(json!({ "count": findings.len(), "findings": findings }))
+                    }
+                    "test" => {
+                        let rep = run_tests(&self.ide_panel.project);
+                        self.ide_panel.last_tests = Some(rep.clone());
+                        Ok(serde_json::to_value(&rep).map_err(|e| e.to_string())?)
+                    }
+                    "add_lib" => {
+                        let lib = call.arguments.get("lib").and_then(|v| v.as_str()).ok_or("Missing 'lib'")?;
+                        let spec = LibrarySpec::parse(lib)?;
+                        let env = self.ide_panel.project.active_env.clone();
+                        LibraryRegistry::add_to_config(&mut self.ide_panel.project.config, &env, &spec)?;
+                        self.ide_panel.project.sync_ini_from_config();
+                        Ok(json!({ "added_lib": spec.to_ini_string() }))
+                    }
+                    "write_file" => {
+                        let file = call.arguments.get("file").and_then(|v| v.as_str()).unwrap_or("src/main.c").to_string();
+                        let content = call.arguments.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        self.ide_panel.project.files.insert(file.clone(), content);
+                        self.ide_panel.active_file = file.clone();
+                        Ok(json!({ "written": file }))
+                    }
+                    other => Err(format!("Unknown ide_action '{other}'")),
+                }
+            }
+            "datasheet_lookup" => {
+                let part = call.arguments.get("part").and_then(|v| v.as_str()).ok_or("Missing 'part'")?;
+                let pull_live = call.arguments.get("pull_live").and_then(|v| v.as_bool()).unwrap_or(false);
+                let url = call.arguments.get("url").and_then(|v| v.as_str());
+                let ds = self.ai_panel.datasheets.lookup(part, pull_live, url)?;
+                self.ai_panel.ds_selected = Some(ds.clone());
+                Ok(serde_json::to_value(&ds).map_err(|e| e.to_string())?)
+            }
+            "ui_switch_tab" => {
+                let t = call.arguments.get("tab").and_then(|v| v.as_str()).unwrap_or("pcb3d");
+                self.tab = match t.to_ascii_lowercase().as_str() {
+                    "schematic" => Tab::Schematic,
+                    "pcb" => Tab::Pcb,
+                    "pcb3d" | "3d" => Tab::Pcb3D,
+                    "simulation" | "sim" => Tab::Simulation,
+                    "registers" | "reg" => Tab::Registers,
+                    "ide" | "platformio" => Tab::EmbeddedIde,
+                    "manufacturing" | "mfg" => Tab::Manufacturing,
+                    _ => Tab::Pcb3D,
+                };
+                Ok(json!({ "active_tab": t }))
+            }
+            other => Err(format!("Unknown AI tool '{other}'")),
+        };
+
+        match res {
+            Ok(v) => ToolResult {
+                call_id: call.id.clone(),
+                name: call.name.clone(),
+                output: v,
+                is_error: false,
+            },
+            Err(err) => ToolResult {
+                call_id: call.id.clone(),
+                name: call.name.clone(),
+                output: json!({ "error": err }),
+                is_error: true,
+            },
+        }
+    }
+
+    fn poll_ai_worker(&mut self, ctx: &egui::Context) {
+        let mut events = Vec::new();
+        while let Ok(ev) = self.ai_panel.worker.rx.try_recv() {
+            events.push(ev);
+        }
+        if !events.is_empty() {
+            ctx.request_repaint();
+        }
+        for ev in events {
+            match ev {
+                AiEvent::Status(st) => {
+                    self.ai_panel.status_line = st;
+                }
+                AiEvent::AssistantText(txt) => {
+                    self.ai_panel.messages.push(ChatMessage {
+                        role: ChatRole::Assistant,
+                        text: txt,
+                    });
+                }
+                AiEvent::RequestTools(calls) => {
+                    let mut results = Vec::new();
+                    for c in calls {
+                        let r = self.execute_ai_tool(&c);
+                        let summary = format!(
+                            "Executed `{}` -> {}",
+                            c.name,
+                            if r.is_error { "error" } else { "ok" }
+                        );
+                        self.ai_panel.messages.push(ChatMessage {
+                            role: ChatRole::ToolLog,
+                            text: summary,
+                        });
+                        results.push(r);
+                    }
+                    let _ = self.ai_panel.worker.tx.send(AiCommand::ToolReply(results));
+                }
+                AiEvent::Error(err) => {
+                    self.ai_panel.messages.push(ChatMessage {
+                        role: ChatRole::SystemError,
+                        text: err,
+                    });
+                    self.ai_panel.status_line = "Error — check Provider/BYOK settings.".into();
+                }
+                AiEvent::TurnFinished => {
+                    self.ai_panel.busy = false;
+                    self.ai_panel.status_line = "Ready".into();
+                }
+            }
+        }
+    }
 }
 
 impl eframe::App for BrodusApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_shortcuts(ctx);
-        if self.tab == Tab::Pcb3D {
-            let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.1);
+        self.poll_ai_worker(ctx);
+        let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.1);
+        if matches!(self.tab, Tab::Pcb3D | Tab::Registers | Tab::EmbeddedIde) {
             self.live_sim.tick_frame(dt, ctx);
         }
 
@@ -1556,6 +1886,8 @@ impl eframe::App for BrodusApp {
                 ui.selectable_value(&mut self.tab, Tab::Pcb, "PCB Layout");
                 ui.selectable_value(&mut self.tab, Tab::Pcb3D, "3D PCB View");
                 ui.selectable_value(&mut self.tab, Tab::Simulation, "Simulation & MCU");
+                ui.selectable_value(&mut self.tab, Tab::Registers, "Registers");
+                ui.selectable_value(&mut self.tab, Tab::EmbeddedIde, "Embedded IDE");
                 ui.selectable_value(&mut self.tab, Tab::Manufacturing, "Manufacturing");
                 ui.separator();
                 if ui.button("Live 3D MCU").clicked() {
@@ -1605,6 +1937,10 @@ impl eframe::App for BrodusApp {
                 if ui.button("Run Sim").clicked() {
                     self.run_simulations();
                     self.tab = Tab::Simulation;
+                }
+                ui.separator();
+                if ui.selectable_label(self.ai_panel.open, "🤖 AI Assistant").clicked() {
+                    self.ai_panel.open = !self.ai_panel.open;
                 }
             });
         });
@@ -1712,11 +2048,57 @@ impl eframe::App for BrodusApp {
             }
         });
 
+        if self.ai_panel.open {
+            let snapshot = self.ai_context_snapshot();
+            egui::SidePanel::right("ai_copilot_dock")
+                .resizable(true)
+                .default_width(340.0)
+                .min_width(280.0)
+                .show(ctx, |ui| {
+                    self.ai_panel.draw_ui(ui, snapshot);
+                });
+        }
+
         egui::CentralPanel::default().show(ctx, |ui| match self.tab {
             Tab::Schematic => self.draw_schematic(ui),
             Tab::Pcb => self.draw_pcb(ui),
             Tab::Pcb3D => self.draw_pcb_3d(ui),
             Tab::Simulation => self.draw_simulation(ui),
+            Tab::Registers => {
+                let mut mutated = false;
+                let mut injected = None;
+                if let Some(mcu) = &mut self.live_sim.mcu {
+                    let out = self.reg_panel.draw(ui, ctx, mcu, dt, false);
+                    mutated = out.register_mutated;
+                    injected = out.injected_code;
+                } else {
+                    ui.label("No active MCU session — click 'Live 3D MCU' to initialize.");
+                }
+                if mutated {
+                    self.live_sim.step_once();
+                }
+                if let Some(code) = injected {
+                    self.ide_panel.insert_code_snippet(&code);
+                    self.tab = Tab::EmbeddedIde;
+                }
+            }
+            Tab::EmbeddedIde => {
+                let mut flash_req = None;
+                if let Some(mcu) = &mut self.live_sim.mcu {
+                    let out = self.ide_panel.draw(ui, ctx, &mut self.reg_panel, mcu, dt);
+                    flash_req = out.flash_to_sim;
+                } else {
+                    ui.label("No active MCU session — click 'Live 3D MCU' to initialize.");
+                }
+                let out = panels::IdePanelOutcome { flash_to_sim: flash_req };
+                if let Some((arch, prog)) = out.flash_to_sim {
+                    self.hex_editor = prog;
+                    self.live_sim.arch = arch;
+                    self.live_sim.reset(&self.project, &self.hex_editor);
+                    self.live_sim.playing = true;
+                    self.tab = Tab::Pcb3D;
+                }
+            }
             Tab::Manufacturing => self.draw_manufacturing(ui),
         });
     }
@@ -1803,4 +2185,46 @@ mod tests {
         eng.toggle_button("SW1");
         assert_eq!(eng.button_states.get("SW1"), Some(&true));
     }
+
+    #[test]
+    fn ai_tool_bridge_controls_registers_ide_and_datasheets() {
+        let mut app = BrodusApp::default();
+        app.live_sim.switch_arch(McuArch::ArmCortexM, &app.project);
+
+        // Toggle GPIOA_MODER + GPIOA_ODR via AI tool and inject C code
+        let r1 = app.execute_ai_tool(&ToolCall {
+            id: "c1".into(),
+            name: "reg_write".into(),
+            arguments: json!({"target": "GPIOA_ODR", "value": 1, "inject_code": true}),
+        });
+        assert!(!r1.is_error);
+        assert_eq!(app.live_sim.mcu.as_ref().unwrap().gpio_out() & 1, 1);
+
+        // Run PlatformIO IDE build via AI tool
+        let r2 = app.execute_ai_tool(&ToolCall {
+            id: "c2".into(),
+            name: "ide_action".into(),
+            arguments: json!({"action": "build"}),
+        });
+        assert!(!r2.is_error);
+        assert_eq!(r2.output["ok"], true);
+
+        // Pull built-in datasheet via AI tool
+        let r3 = app.execute_ai_tool(&ToolCall {
+            id: "c3".into(),
+            name: "datasheet_lookup".into(),
+            arguments: json!({"part": "ESP32-C3", "pull_live": false}),
+        });
+        assert!(!r3.is_error);
+        assert_eq!(r3.output["manufacturer"], "Espressif");
+
+        // Bit animation decay sanity
+        let mut anim = panels::BitAnimState::default();
+        anim.sample(false);
+        anim.sample(true);
+        assert_eq!(anim.flip_progress, 1.0);
+        assert!(anim.tick(0.016));
+        assert!(anim.flip_progress < 1.0);
+    }
+
 }

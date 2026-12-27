@@ -1,6 +1,7 @@
 pub mod ihex;
 pub mod mcu;
 pub mod mcu_multi;
+pub mod registers;
 pub mod spice_parser;
 
 use crate::mcu::McuCore;
@@ -1536,4 +1537,43 @@ X1 VIN VMID VDIV
         session.set_button_pressed("SW1", true);
         let _ = session.step_multi(&mut mcu).expect("step after button");
     }
+
+    #[test]
+    fn register_bidirectional_arm_avr_pic_esp32() {
+        use crate::registers::{find_register, generate_register_code, registers_for_arch};
+
+        // ARM Cortex-M
+        let mut arm = MultiMcu::from_arch_and_input(McuArch::ArmCortexM, None, 1_000_000.0).unwrap();
+        let moder = find_register(McuArch::ArmCortexM, "GPIOA_MODER").unwrap();
+        let odr = find_register(McuArch::ArmCortexM, "GPIOA_ODR").unwrap();
+        arm.write_register(moder.addr, 0x0000_0001);
+        arm.write_register(odr.addr, 0x0000_0001);
+        assert_eq!(arm.peek_register(moder.addr), 0x0000_0001);
+        assert_eq!(arm.peek_register(odr.addr), 0x0000_0001);
+        assert_eq!(arm.gpio_out() & 1, 1);
+        let code = generate_register_code(McuArch::ArmCortexM, moder, 0x0000_0001);
+        assert!(code.contains("GPIOA->MODER = 0x00000001U;"));
+
+        // AVR8 PINB write-1 toggle
+        let mut avr = MultiMcu::from_arch_and_input(McuArch::Avr8, None, 1_000_000.0).unwrap();
+        avr.write_register(0x24, 0x01); // DDRB
+        avr.write_register(0x25, 0x00); // PORTB
+        avr.write_register(0x23, 0x01); // PINB toggle
+        assert_eq!(avr.peek_register(0x25), 0x01);
+
+        // PIC14 inverted TRISB
+        let mut pic = MultiMcu::from_arch_and_input(McuArch::Pic14, None, 1_000_000.0).unwrap();
+        pic.write_register(0x86, 0xFE); // TRISB.0 = 0 (Output)
+        pic.write_register(0x06, 0x01); // PORTB.0 = 1
+        assert_eq!(pic.gpio_dir() & 1, 1);
+        assert_eq!(pic.gpio_out() & 1, 1);
+
+        // ESP32-C3
+        let mut esp = MultiMcu::from_arch_and_input(McuArch::Esp32Rv32, None, 1_000_000.0).unwrap();
+        esp.write_register(0x6000_4020, 0x01);
+        esp.write_register(0x6000_4004, 0x01);
+        assert_eq!(esp.gpio_out() & 1, 1);
+        assert!(registers_for_arch(McuArch::Esp32Rv32).len() >= 6);
+    }
+
 }

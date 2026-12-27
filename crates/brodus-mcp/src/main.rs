@@ -4,7 +4,13 @@ use brodus_pcb::{
     export_kicad_pcb, generate_zone_fill, run_drc, shove_route_segment, ShoveRequest, ShoveStyle,
 };
 use brodus_sim::mcu::McuCore;
+use brodus_ai::DatasheetManager;
+use brodus_ide::{
+    build_project, check_project, run_tests, scaffold_project, BoardRegistry, IdeProject,
+    LibraryRegistry, LibrarySpec,
+};
 use brodus_sim::mcu_multi::{McuArch, MultiMcu};
+use brodus_sim::registers::{find_register, generate_register_code, registers_for_arch};
 use brodus_sim::spice_parser::parse_spice_netlist;
 use brodus_sim::{
     simulate_ac, simulate_dc, simulate_dc_sweep, simulate_mixed_signal,
@@ -23,6 +29,8 @@ struct LiveMcpSession {
 struct McpState {
     project: Project,
     live_session: Option<LiveMcpSession>,
+    ide_project: IdeProject,
+    datasheets: DatasheetManager,
 }
 
 impl Default for McpState {
@@ -30,6 +38,8 @@ impl Default for McpState {
         Self {
             project: Project::demo_rc_filter(),
             live_session: None,
+            ide_project: scaffold_project("BrodusFirmware", "disco_f407vg", Some("stm32cube"), Some(115200)).unwrap_or_else(|_| IdeProject { name: "BrodusFirmware".into(), active_env: "uno".into(), config: Default::default(), files: BTreeMap::new() }),
+            datasheets: DatasheetManager::new(),
         }
     }
 }
@@ -326,6 +336,123 @@ fn tool_definitions() -> Value {
                     "button_id": { "type": "string" },
                     "button_pressed": { "type": "boolean" }
                 }
+            }
+        }
+        ,
+        {
+            "name": "reg_list",
+            "description": "Lists datasheet-verified hardware registers and current live values for an MCU architecture (arm_cortex_m, avr8, arduino, pic14, esp32_rv32, esp_idf).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "arch": { "type": "string" },
+                    "category": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "reg_read",
+            "description": "Reads a live MCU hardware register by name (e.g. 'GPIOA_MODER') or hex address and decodes all bit-fields.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string" },
+                    "arch": { "type": "string" }
+                },
+                "required": ["target"]
+            }
+        },
+        {
+            "name": "reg_write",
+            "description": "Writes a live MCU hardware register by name or hex address, immediately updating simulated GPIO/UART peripherals.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string" },
+                    "value": { "type": "integer" },
+                    "mask": { "type": "integer" },
+                    "arch": { "type": "string" }
+                },
+                "required": ["target", "value"]
+            }
+        },
+        {
+            "name": "reg_generate_code",
+            "description": "Generates idiomatic C/CMSIS/AVR/PIC/ESP-IDF initialization code for a register value.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string" },
+                    "value": { "type": "integer" },
+                    "arch": { "type": "string" }
+                },
+                "required": ["target"]
+            }
+        },
+        {
+            "name": "ide_init_project",
+            "description": "Scaffolds a PlatformIO-compatible embedded project (platformio.ini, src/main.*, include/config.h, test/test_main.c) for a target board.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "board": { "type": "string" },
+                    "framework": { "type": "string" },
+                    "monitor_speed": { "type": "integer" }
+                },
+                "required": ["board"]
+            }
+        },
+        {
+            "name": "ide_build",
+            "description": "Builds the active PlatformIO-style IDE project and reports Flash/RAM memory usage and compiler diagnostics.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "env": { "type": "string" } }
+            }
+        },
+        {
+            "name": "ide_check",
+            "description": "Runs PlatformIO-style static code analysis (pio check) catching missing volatile, unsafe strcpy/sprintf, and unconfigured GPIO writes.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "ide_test",
+            "description": "Runs Unity-style embedded unit tests (pio test) on the active IDE project.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "ide_list_boards",
+            "description": "Searches the PlatformIO board registry (STM32, Arduino, ESP32, PIC, RP2040, nRF52840).",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "query": { "type": "string" } }
+            }
+        },
+        {
+            "name": "ide_manage_lib",
+            "description": "Searches, adds, or removes PlatformIO libraries in platformio.ini lib_deps.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["search", "add", "remove"] },
+                    "query": { "type": "string" },
+                    "spec": { "type": "string" }
+                },
+                "required": ["action"]
+            }
+        },
+        {
+            "name": "datasheet_lookup",
+            "description": "Pulls electrical specifications, pinout, register bases, and official datasheet URL for any MCU or electronic component (built-in DB + optional live HTTP pull).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "part": { "type": "string" },
+                    "pull_live": { "type": "boolean" },
+                    "url": { "type": "string" }
+                },
+                "required": ["part"]
             }
         }
     ])
@@ -740,6 +867,189 @@ fn call_tool(state: &mut McpState, name: &str, args: &Value) -> Result<Value, St
                 "total_ticks": live.mcu.ticks()
             }))
         }
+        "reg_list" => {
+            let arch = match args.get("arch").and_then(|v| v.as_str()) {
+                Some(a) => McuArch::from_name(a)?,
+                None => state
+                    .live_session
+                    .as_ref()
+                    .map(|l| l.mcu.arch())
+                    .unwrap_or(McuArch::ArmCortexM),
+            };
+            let cat_filter = args.get("category").and_then(|v| v.as_str()).map(|c| c.to_ascii_lowercase());
+            let regs: Vec<Value> = registers_for_arch(arch)
+                .iter()
+                .filter(|r| {
+                    cat_filter
+                        .as_ref()
+                        .map(|f| format!("{:?}", r.category).to_ascii_lowercase().contains(f))
+                        .unwrap_or(true)
+                })
+                .map(|r| {
+                    let cur = state
+                        .live_session
+                        .as_ref()
+                        .filter(|l| l.mcu.arch() == arch)
+                        .map(|l| l.mcu.peek_register(r.addr))
+                        .unwrap_or(r.reset_value);
+                    json!({
+                        "name": r.name,
+                        "addr": format!("0x{:08X}", r.addr),
+                        "width_bits": r.width_bits,
+                        "category": r.category.label(),
+                        "value_hex": format!("0x{:08X}", cur),
+                        "value": cur,
+                        "reset_hex": format!("0x{:08X}", r.reset_value),
+                        "description": r.description,
+                    })
+                })
+                .collect();
+            Ok(json!({ "arch": arch.display_name(), "registers": regs }))
+        }
+        "reg_read" => {
+            let target = args.get("target").and_then(|v| v.as_str()).ok_or("Missing 'target'")?;
+            let arch = match args.get("arch").and_then(|v| v.as_str()) {
+                Some(a) => McuArch::from_name(a)?,
+                None => state.live_session.as_ref().map(|l| l.mcu.arch()).unwrap_or(McuArch::ArmCortexM),
+            };
+            let reg = find_register(arch, target).ok_or_else(|| format!("Register '{target}' not found for {}", arch.display_name()))?;
+            let cur = state
+                .live_session
+                .as_ref()
+                .filter(|l| l.mcu.arch() == arch)
+                .map(|l| l.mcu.peek_register(reg.addr))
+                .unwrap_or(reg.reset_value);
+            let fields: Vec<Value> = reg.fields.iter().map(|f| json!({
+                "name": f.name,
+                "bits": format!("[{}:{}]", f.bit_high, f.bit_low),
+                "access": f.access.short_label(),
+                "value": f.extract(cur),
+                "decoded": f.decode_label(cur),
+                "description": f.description,
+            })).collect();
+            Ok(json!({
+                "name": reg.name,
+                "addr": format!("0x{:08X}", reg.addr),
+                "value": cur,
+                "hex": format!("0x{:08X}", cur),
+                "bin": format!("0b{:0b}", cur),
+                "fields": fields,
+            }))
+        }
+        "reg_write" => {
+            let target = args.get("target").and_then(|v| v.as_str()).ok_or("Missing 'target'")?;
+            let raw_val = args.get("value").and_then(|v| v.as_u64()).ok_or("Missing integer 'value'")? as u32;
+            let arch = match args.get("arch").and_then(|v| v.as_str()) {
+                Some(a) => McuArch::from_name(a)?,
+                None => state.live_session.as_ref().map(|l| l.mcu.arch()).unwrap_or(McuArch::ArmCortexM),
+            };
+            let reg = find_register(arch, target).ok_or_else(|| format!("Register '{target}' not found"))?;
+            if state.live_session.is_none() || state.live_session.as_ref().map(|l| l.mcu.arch()) != Some(arch) {
+                let session = MixedSignalSession::new(&state.project, 2e-6).map_err(|e| e.to_string())?;
+                let mcu = MultiMcu::from_arch_and_input(arch, None, 1_000_000.0)?;
+                state.live_session = Some(LiveMcpSession { session, mcu, last_uart_len: 0 });
+            }
+            let live = state.live_session.as_mut().ok_or("No live MCU session")?;
+            let old_val = live.mcu.peek_register(reg.addr);
+            let next_val = if let Some(mask) = args.get("mask").and_then(|v| v.as_u64()) {
+                let m = mask as u32;
+                (old_val & !m) | (raw_val & m)
+            } else {
+                raw_val
+            };
+            live.mcu.write_register(reg.addr, next_val);
+            let new_val = live.mcu.peek_register(reg.addr);
+            Ok(json!({
+                "name": reg.name,
+                "addr": format!("0x{:08X}", reg.addr),
+                "old_hex": format!("0x{:08X}", old_val),
+                "new_hex": format!("0x{:08X}", new_val),
+                "gpio_out": live.mcu.gpio_out(),
+                "gpio_dir": live.mcu.gpio_dir(),
+            }))
+        }
+        "reg_generate_code" => {
+            let target = args.get("target").and_then(|v| v.as_str()).ok_or("Missing 'target'")?;
+            let arch = match args.get("arch").and_then(|v| v.as_str()) {
+                Some(a) => McuArch::from_name(a)?,
+                None => state.live_session.as_ref().map(|l| l.mcu.arch()).unwrap_or(McuArch::ArmCortexM),
+            };
+            let reg = find_register(arch, target).ok_or_else(|| format!("Register '{target}' not found"))?;
+            let val = args
+                .get("value")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32)
+                .unwrap_or_else(|| {
+                    state
+                        .live_session
+                        .as_ref()
+                        .filter(|l| l.mcu.arch() == arch)
+                        .map(|l| l.mcu.peek_register(reg.addr))
+                        .unwrap_or(reg.reset_value)
+                });
+            let code = generate_register_code(arch, reg, val);
+            Ok(json!({ "register": reg.name, "arch": arch.display_name(), "code": code }))
+        }
+        "ide_init_project" => {
+            let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("BrodusFirmware");
+            let board = args.get("board").and_then(|v| v.as_str()).ok_or("Missing 'board'")?;
+            let fw = args.get("framework").and_then(|v| v.as_str());
+            let speed = args.get("monitor_speed").and_then(|v| v.as_u64()).map(|n| n as u32);
+            let proj = scaffold_project(name, board, fw, speed)?;
+            state.ide_project = proj.clone();
+            Ok(serde_json::to_value(&proj).map_err(|e| e.to_string())?)
+        }
+        "ide_build" => {
+            let env = args.get("env").and_then(|v| v.as_str());
+            let res = build_project(&state.ide_project, env);
+            Ok(serde_json::to_value(&res).map_err(|e| e.to_string())?)
+        }
+        "ide_check" => {
+            let findings = check_project(&state.ide_project);
+            Ok(json!({ "env": state.ide_project.active_env, "count": findings.len(), "findings": findings }))
+        }
+        "ide_test" => {
+            let report = run_tests(&state.ide_project);
+            Ok(serde_json::to_value(&report).map_err(|e| e.to_string())?)
+        }
+        "ide_list_boards" => {
+            let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let boards = BoardRegistry::search(q);
+            Ok(serde_json::to_value(&boards).map_err(|e| e.to_string())?)
+        }
+        "ide_manage_lib" => {
+            let action = args.get("action").and_then(|v| v.as_str()).ok_or("Missing 'action'")?;
+            match action {
+                "search" => {
+                    let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                    let libs = LibraryRegistry::search(q, None);
+                    Ok(serde_json::to_value(&libs).map_err(|e| e.to_string())?)
+                }
+                "add" => {
+                    let spec_str = args.get("spec").and_then(|v| v.as_str()).ok_or("Missing 'spec'")?;
+                    let spec = LibrarySpec::parse(spec_str)?;
+                    let env = state.ide_project.active_env.clone();
+                    LibraryRegistry::add_to_config(&mut state.ide_project.config, &env, &spec)?;
+                    state.ide_project.sync_ini_from_config();
+                    Ok(json!({ "added": spec.to_ini_string(), "platformio_ini": state.ide_project.files.get("platformio.ini") }))
+                }
+                "remove" => {
+                    let needle = args.get("spec").or_else(|| args.get("query")).and_then(|v| v.as_str()).ok_or("Missing 'spec'")?;
+                    let env = state.ide_project.active_env.clone();
+                    let removed = LibraryRegistry::remove_from_config(&mut state.ide_project.config, &env, needle);
+                    state.ide_project.sync_ini_from_config();
+                    Ok(json!({ "removed": removed, "platformio_ini": state.ide_project.files.get("platformio.ini") }))
+                }
+                other => Err(format!("Unsupported ide_manage_lib action '{other}'")),
+            }
+        }
+        "datasheet_lookup" => {
+            let part = args.get("part").and_then(|v| v.as_str()).ok_or("Missing 'part'")?;
+            let pull_live = args.get("pull_live").and_then(|v| v.as_bool()).unwrap_or(false);
+            let url = args.get("url").and_then(|v| v.as_str());
+            let ds = state.datasheets.lookup(part, pull_live, url)?;
+            Ok(serde_json::to_value(&ds).map_err(|e| e.to_string())?)
+        }
         _ => Err(format!("Unknown tool: {name}")),
     }
 }
@@ -930,7 +1240,7 @@ mod tests {
     fn mcp_full_editing_sim_and_manufacturing_roundtrip() {
         let mut state = McpState::default();
         let list = handle_request(&mut state, &json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 28);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 39);
 
         let add = handle_request(&mut state, &json!({
             "jsonrpc":"2.0","id":2,"method":"tools/call",
@@ -992,4 +1302,45 @@ mod tests {
         })).unwrap();
         assert!(imp["result"]["content"][0]["text"].as_str().unwrap().contains("D1"));
     }
+
+    #[test]
+    fn mcp_v08_registers_ide_and_datasheets() {
+        let mut state = McpState::default();
+        let _ = handle_request(&mut state, &json!({
+            "jsonrpc":"2.0","id":20,"method":"tools/call",
+            "params":{"name":"project_load_demo","arguments":{"demo":"mcu_3d_live"}}
+        })).unwrap();
+
+        // Register write + read + codegen
+        let w = handle_request(&mut state, &json!({
+            "jsonrpc":"2.0","id":21,"method":"tools/call",
+            "params":{"name":"reg_write","arguments":{"arch":"arm_cortex_m","target":"GPIOA_ODR","value":1}}
+        })).unwrap();
+        assert!(w["result"]["isError"].is_null());
+        let cg = handle_request(&mut state, &json!({
+            "jsonrpc":"2.0","id":22,"method":"tools/call",
+            "params":{"name":"reg_generate_code","arguments":{"arch":"arm_cortex_m","target":"GPIOA_ODR"}}
+        })).unwrap();
+        assert!(cg["result"]["content"][0]["text"].as_str().unwrap().contains("GPIOA->ODR"));
+
+        // PlatformIO IDE init + build + check + test
+        let init = handle_request(&mut state, &json!({
+            "jsonrpc":"2.0","id":23,"method":"tools/call",
+            "params":{"name":"ide_init_project","arguments":{"name":"MotorCtrl","board":"esp32-c3-devkitm-1","framework":"espidf"}}
+        })).unwrap();
+        assert!(init["result"]["isError"].is_null());
+        let bld = handle_request(&mut state, &json!({
+            "jsonrpc":"2.0","id":24,"method":"tools/call",
+            "params":{"name":"ide_build","arguments":{}}
+        })).unwrap();
+        assert!(bld["result"]["content"][0]["text"].as_str().unwrap().contains(""ok": true"));
+
+        // Datasheet lookup
+        let ds = handle_request(&mut state, &json!({
+            "jsonrpc":"2.0","id":25,"method":"tools/call",
+            "params":{"name":"datasheet_lookup","arguments":{"part":"STM32F407VG","pull_live":false}}
+        })).unwrap();
+        assert!(ds["result"]["content"][0]["text"].as_str().unwrap().contains("STMicroelectronics"));
+    }
+
 }

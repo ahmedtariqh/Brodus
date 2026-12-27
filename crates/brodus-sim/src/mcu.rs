@@ -1,5 +1,6 @@
 use crate::ihex::{bytes_to_avr_words, parse_intel_hex};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Verified 4-line AVR Intel HEX firmware:
 /// Sets DDRB.0=1, transmits "OK\n" to UDR0 (0x00C6), then toggles PORTB.0 in a delay loop.
@@ -43,6 +44,7 @@ pub struct McuCore {
     pub halted: bool,
     pub uart_tx: Vec<u8>,
     pub flash: Vec<u16>,
+    pub shadow_regs: BTreeMap<u32, u32>,
 }
 
 impl McuCore {
@@ -62,6 +64,7 @@ impl McuCore {
             halted: false,
             uart_tx: Vec::new(),
             flash,
+            shadow_regs: BTreeMap::new(),
         })
     }
 
