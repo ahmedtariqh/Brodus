@@ -9,7 +9,7 @@ use brodus_sim::{
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Write};
 
 struct McpState {
     project: Project,

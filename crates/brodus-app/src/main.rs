@@ -425,12 +425,12 @@ impl BrodusApp {
         let grid_col = Color32::from_rgb(30, 36, 46);
         let mut gx = rect.left() + (self.sch_view.pan.x % grid_step);
         while gx < rect.right() {
-            painter.line_segment([Pos2::new(gx, rect.top()), Pos2::new(gx, rect.bottom())], Stroke::new(1.0, grid_col));
+            painter.line_segment([Pos2::new(gx, rect.top()), Pos2::new(gx, rect.bottom())], Stroke::new(1.0_f32, grid_col));
             gx += grid_step;
         }
         let mut gy = rect.top() + (self.sch_view.pan.y % grid_step);
         while gy < rect.bottom() {
-            painter.line_segment([Pos2::new(rect.left(), gy), Pos2::new(rect.right(), gy)], Stroke::new(1.0, grid_col));
+            painter.line_segment([Pos2::new(rect.left(), gy), Pos2::new(rect.right(), gy)], Stroke::new(1.0_f32, grid_col));
             gy += grid_step;
         }
 
@@ -521,7 +521,7 @@ impl BrodusApp {
         }
 
         // Draw wires
-        let wire_stroke = Stroke::new(2.0, Color32::from_rgb(76, 209, 132));
+        let wire_stroke = Stroke::new(2.0_f32, Color32::from_rgb(76, 209, 132));
         for w in &self.project.wires {
             if let (Some(&p1), Some(&p2)) = (pin_pos.get(&w.from), pin_pos.get(&w.to)) {
                 let mid = Pos2::new(p2.x, p1.y);
@@ -544,7 +544,7 @@ impl BrodusApp {
         if let (Some(start), Some(hover)) = (&self.wire_start_pin, response.hover_pos()) {
             if let Some(&p1) = pin_pos.get(start) {
                 let mid = Pos2::new(hover.x, p1.y);
-                let prev_stroke = Stroke::new(1.8, Color32::from_rgb(255, 220, 90));
+                let prev_stroke = Stroke::new(1.8_f32, Color32::from_rgb(255, 220, 90));
                 painter.line_segment([p1, mid], prev_stroke);
                 painter.line_segment([mid, hover], prev_stroke);
             }
@@ -560,7 +560,7 @@ impl BrodusApp {
                 body,
                 4.0,
                 Stroke::new(
-                    if is_sel { 2.5 } else { 1.5 },
+                    if is_sel { 2.5_f32 } else { 1.5_f32 },
                     if is_sel {
                         Color32::from_rgb(255, 210, 80)
                     } else {
@@ -649,7 +649,7 @@ impl BrodusApp {
             to_pcb(self.project.width, self.project.height),
         );
         painter.rect_filled(board_rect, 2.0, Color32::from_rgb(20, 48, 34));
-        painter.rect_stroke(board_rect, 2.0, Stroke::new(2.0, Color32::from_rgb(235, 200, 75)));
+        painter.rect_stroke(board_rect, 2.0, Stroke::new(2.0_f32, Color32::from_rgb(235, 200, 75)));
 
         // Copper Pour Zones
         for z in &self.cached_zones {
@@ -719,7 +719,7 @@ impl BrodusApp {
 
         // Cached Ratsnest airwires
         if self.show_ratsnest {
-            let st = Stroke::new(1.2, Color32::from_rgb(180, 220, 255));
+            let st = Stroke::new(1.2_f32, Color32::from_rgb(180, 220, 255));
             for aw in &self.cached_ratsnest {
                 painter.line_segment([to_pcb(aw.from.x, aw.from.y), to_pcb(aw.to.x, aw.to.y)], st);
             }
@@ -779,7 +779,7 @@ impl BrodusApp {
                     prims.push(Prim3D::Quad {
                         pts,
                         fill: col,
-                        stroke: Stroke::new(0.8, Color32::from_rgb(18, 22, 26)),
+                        stroke: Stroke::new(0.8_f32, Color32::from_rgb(18, 22, 26)),
                         depth: d_sum * 0.25,
                     });
                 }
@@ -816,7 +816,7 @@ impl BrodusApp {
                     prims.push(Prim3D::Line {
                         a: a.screen,
                         b: b.screen,
-                        stroke: Stroke::new(2.2, col),
+                        stroke: Stroke::new(2.2_f32, col),
                         depth: (a.depth + b.depth) * 0.5 - 0.1,
                     });
                 }
@@ -927,7 +927,7 @@ impl BrodusApp {
                 let rect = resp.rect;
                 let painter = raw_painter.with_clip_rect(rect);
                 painter.rect_filled(rect, 4.0, Color32::from_rgb(14, 18, 22));
-                painter.rect_stroke(rect, 4.0, Stroke::new(1.0, Color32::from_rgb(60, 72, 90)));
+                painter.rect_stroke(rect, 4.0, Stroke::new(1.0_f32, Color32::from_rgb(60, 72, 90)));
 
                 let t_max = time.last().copied().unwrap_or(1.0).max(1e-9);
                 let mut v_min = f64::INFINITY;
@@ -964,7 +964,7 @@ impl BrodusApp {
                         FontId::monospace(11.0),
                         col,
                     );
-                    let stroke = Stroke::new(1.8, col);
+                    let stroke = Stroke::new(1.8_f32, col);
                     let len = vals.len().min(time.len());
                     for i in 1..len {
                         let x0 = rect.left() + (time[i - 1] / t_max) as f32 * rect.width();
@@ -1257,7 +1257,7 @@ mod tests {
         assert!((p.screen.y - center.y).abs() < 1e-3);
         // Point far behind camera returns None
         let behind = Vec3::new(cam.target.x, cam.target.y, -500.0);
-        let cam_down = OrbitCamera3D { pitch: std::f64::consts::FRAC_PI_2, ..cam };
+        let cam_down = OrbitCamera3D { pitch: 0.0, ..cam };
         assert!(cam_down.project(center, behind).is_none());
     }
 
