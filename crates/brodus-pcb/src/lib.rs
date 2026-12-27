@@ -1340,7 +1340,7 @@ pub struct ShoveReport {
 
 fn net_clearance_pair(project: &Project, net_a: &str, net_b: &str) -> f64 {
     let mut clr = project.clearance;
-    for r in &project.rules.net_rules {
+    for r in &project.rules.nets {
         if r.net == net_a || r.net == net_b {
             if let Some(c) = r.clearance {
                 clr = clr.max(c);
@@ -1381,7 +1381,8 @@ fn check_segment_hard_obstacles(
         });
     }
     for ko in &project.rules.keepouts {
-        if ko.layer == layer || ko.layer == "*" || ko.layer.eq_ignore_ascii_case("ALL") {
+        let ko_matches = ko.layer.as_deref().map(|l| l == layer || l == "*" || l.eq_ignore_ascii_case("ALL")).unwrap_or(true);
+        if ko_matches {
             if segment_intersects_aabb(
                 p0,
                 p1,
@@ -1892,9 +1893,9 @@ mod tests {
             vias: vec![],
             zones: vec![],
             rules: DesignRules {
-                net_rules: vec![],
+                nets: vec![],
                 keepouts: vec![KeepoutZone {
-                    layer: "F.Cu".into(),
+                    layer: Some("F.Cu".into()),
                     x: 4.0,
                     y: 1.0,
                     width: 45.0,

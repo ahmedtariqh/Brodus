@@ -11,8 +11,8 @@
 //! Every architecture exposes the same Norton D/A (`pin_drive`) and CMOS Schmitt A/D
 //! (`sample_analog_pin`) boundary so any MCU co-simulates end-to-end with the SPICE engine.
 
-use crate::ihex::{parse_intel_hex, words_le16};
-use crate::mcu::{McuCore, McuSimResult, PinTrace};
+use crate::ihex::{bytes_to_avr_words, parse_intel_hex};
+use crate::mcu::{McuCore, McuSimResult, McuTraceSample};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -425,7 +425,7 @@ impl Pic14Core {
 
     pub fn from_intel_hex(hex: &str, clock_hz: f64) -> Result<Self, String> {
         let img = parse_intel_hex(hex)?;
-        let words: Vec<u16> = words_le16(&img).into_iter().map(|w| w & 0x3FFF).collect();
+        let words: Vec<u16> = bytes_to_avr_words(&img).into_iter().map(|w| w & 0x3FFF).collect();
         let mut ram = [0u8; 256];
         ram[Self::TRISB] = 0xFF; // Inputs by default on reset
         Ok(Self {
@@ -1096,7 +1096,7 @@ impl MultiMcu {
 
     pub fn step(&mut self) {
         match self {
-            Self::Avr8(c) => c.step(),
+            Self::Avr8(c) => c.step_instruction(),
             Self::Arduino(c) | Self::EspIdf(c) => c.step(),
             Self::ArmCortexM(c) => c.step(),
             Self::Pic14(c) => c.step(),
@@ -1218,25 +1218,26 @@ impl MultiMcu {
 
     pub fn run_standalone(&mut self, cycles: usize, sample_every: usize) -> McuSimResult {
         let sample_every = sample_every.max(1);
-        let mut traces = Vec::new();
-        let vdd = self.vdd();
+        let mut samples = Vec::new();
         for c in 0..cycles {
             self.step();
             if c % sample_every == 0 {
-                let is_out = (self.gpio_dir() & 1) != 0;
-                let high = (self.gpio_out() & 1) != 0;
-                traces.push(PinTrace {
+                let dir = self.gpio_dir();
+                let out = self.gpio_out();
+                let inp = self.gpio_in();
+                samples.push(McuTraceSample {
                     tick: self.ticks(),
-                    time_us: (self.ticks() as f64 / self.clock_hz()) * 1e6,
-                    port_b: self.gpio_out(),
-                    pb0_voltage: if is_out && high { vdd } else { 0.0 },
+                    time_s: self.ticks() as f64 / self.clock_hz(),
+                    port_b: out,
+                    pin_b: (out & dir) | (inp & !dir),
                 });
             }
         }
         McuSimResult {
+            clock_hz: self.clock_hz(),
             total_ticks: self.ticks(),
             uart_output: self.uart_string(),
-            traces,
+            samples,
         }
     }
 }

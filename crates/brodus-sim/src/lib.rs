@@ -633,11 +633,11 @@ fn solve_operating_step(
                         stamp_v(&mut a, &mut b, n1, n2, branch, 0.0);
                     }
                 }
-                CompiledElem::Diode {
-                    n1: &n1,
-                    n2: &n2,
-                    is: &is,
-                    n_ideality: &n_ideality,
+                &CompiledElem::Diode {
+                    n1,
+                    n2,
+                    is,
+                    n_ideality,
                     ..
                 } => {
                     let vd = node_v(&x, n1) - node_v(&x, n2);
@@ -646,7 +646,8 @@ fn solve_operating_step(
                     stamp_g(&mut a, n1, n2, gd);
                     stamp_i(&mut b, n1, n2, ieq);
                 }
-                CompiledElem::Switch { n1: &n1, n2: &n2, pressed: &pressed, .. } => {
+                CompiledElem::Switch { n1, n2, pressed, .. } => {
+                    let (n1, n2, pressed) = (*n1, *n2, *pressed);
                     let r = if pressed { 1.0 } else { 1e7 };
                     stamp_g(&mut a, n1, n2, 1.0 / r);
                 }
@@ -1221,11 +1222,11 @@ pub fn simulate_ac(
                     }
                     a[branch][branch] = a[branch][branch].sub(C64(0.0, omega * l));
                 }
-                CompiledElem::Diode {
-                    n1: &n1,
-                    n2: &n2,
-                    is: &is,
-                    n_ideality: &n_ideality,
+                &CompiledElem::Diode {
+                    n1,
+                    n2,
+                    is,
+                    n_ideality,
                     ..
                 } => {
                     let vd = node_v(&dc_x, n1) - node_v(&dc_x, n2);
@@ -1487,8 +1488,8 @@ mod tests {
                 "{arch:?} UART '{}' missing '{expected_uart}'",
                 res.uart_output
             );
-            let hi = res.traces.iter().any(|t| t.pb0_voltage > 2.5);
-            let lo = res.traces.iter().any(|t| t.pb0_voltage < 0.5);
+            let hi = res.samples.iter().any(|t| (t.port_b & 1) != 0);
+            let lo = res.samples.iter().any(|t| (t.port_b & 1) == 0);
             assert!(hi && lo, "{arch:?} did not toggle GPIO0");
         }
     }
