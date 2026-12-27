@@ -859,7 +859,7 @@ fn build_system_prompt(context_snapshot: &str) -> String {
     )
 }
 
-pub fn build_openai_payload(
+fn build_openai_payload(
     cfg: &AiProviderConfig,
     system_prompt: &str,
     turns: &[InternalTurn],
@@ -926,7 +926,7 @@ pub fn build_openai_payload(
     })
 }
 
-pub fn build_anthropic_payload(
+fn build_anthropic_payload(
     cfg: &AiProviderConfig,
     system_prompt: &str,
     turns: &[InternalTurn],
@@ -987,7 +987,7 @@ pub fn build_anthropic_payload(
     })
 }
 
-pub fn build_gemini_payload(
+fn build_gemini_payload(
     cfg: &AiProviderConfig,
     system_prompt: &str,
     turns: &[InternalTurn],

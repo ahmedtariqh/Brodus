@@ -1588,7 +1588,7 @@ impl BrodusApp {
     }
 
     fn execute_ai_tool(&mut self, call: &ToolCall) -> ToolResult {
-        let res: Result<Value, String> = match call.name.as_str() {
+        let res: Result<Value, String> = (|| -> Result<Value, String> { match call.name.as_str() {
             "project_inspect" => Ok(json!({
                 "title": self.project.title,
                 "components": self.project.components.iter().map(|c| json!({"id": c.id, "kind": c.kind.display_name(), "value": c.value})).collect::<Vec<_>>(),
@@ -1627,17 +1627,28 @@ impl BrodusApp {
                     "mosfet_p" | "pmos" => ComponentKind::MosfetP,
                     "opamp" => ComponentKind::OpAmp,
                     "mcu" => ComponentKind::Mcu,
-                    "vsource" | "v" => ComponentKind::VSource,
-                    "pulse" => ComponentKind::PulseSource,
+                    "vsource" | "v" => ComponentKind::DcVoltage,
+                    "pulse" => ComponentKind::PulseVoltage,
                     "gnd" | "ground" => ComponentKind::Ground,
                     _ => ComponentKind::Resistor,
                 };
                 let value = call.arguments.get("value").and_then(|v| v.as_str()).unwrap_or("1k").to_string();
                 let x = call.arguments.get("x").and_then(|v| v.as_f64()).unwrap_or(200.0);
                 let y = call.arguments.get("y").and_then(|v| v.as_f64()).unwrap_or(160.0);
-                let mut comp = Component::new(id.clone(), kind, value.clone(), x, y);
-                comp.bx = (x * 0.15).clamp(8.0, self.project.width - 8.0);
-                comp.by = (y * 0.15).clamp(8.0, self.project.height - 8.0);
+                let comp = Component {
+                    id: id.clone(),
+                    kind,
+                    value: value.clone(),
+                    x,
+                    y,
+                    angle: 0.0,
+                    bx: (x * 0.15).clamp(8.0, self.project.width - 8.0),
+                    by: (y * 0.15).clamp(8.0, self.project.height - 8.0),
+                    board_angle: 0.0,
+                    sheet: "Main".into(),
+                    dnp: false,
+                    parameters: BTreeMap::new(),
+                };
                 self.history.push(self.project.clone());
                 self.project.components.push(comp);
                 self.on_project_changed(false);
@@ -1648,7 +1659,8 @@ impl BrodusApp {
                 let to = call.arguments.get("to").and_then(|v| v.as_str()).ok_or("Missing 'to'")?.to_string();
                 let net = call.arguments.get("net").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 self.history.push(self.project.clone());
-                self.project.wires.push(Wire { from: from.clone(), to: to.clone(), net: net.clone() });
+                let net_opt = if net.is_empty() { None } else { Some(net.clone()) };
+                self.project.wires.push(Wire { from: from.clone(), to: to.clone(), net: net_opt });
                 self.on_project_changed(false);
                 Ok(json!({ "connected": format!("{from} -> {to}"), "net": net }))
             }
@@ -1675,7 +1687,7 @@ impl BrodusApp {
                         let btn = call.arguments.get("button_id").and_then(|v| v.as_str()).unwrap_or("SW1");
                         self.live_sim.toggle_button(btn);
                     }
-                    other => return ToolResult { call_id: call.id.clone(), name: call.name.clone(), output: json!({"error": format!("Unknown action '{other}'")}), is_error: true },
+                    other => return Err(format!("Unknown action '{other}'")),
                 }
                 Ok(json!({
                     "action": action,
@@ -1799,7 +1811,7 @@ impl BrodusApp {
                 Ok(json!({ "active_tab": t }))
             }
             other => Err(format!("Unknown AI tool '{other}'")),
-        };
+        } })();
 
         match res {
             Ok(v) => ToolResult {
