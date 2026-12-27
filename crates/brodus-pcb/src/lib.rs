@@ -1274,6 +1274,432 @@ pub fn export_centroid_csv(project: &Project) -> String {
     out
 }
 
+
+// ============================================================================
+// Interactive Push-and-Shove Trace Router (v0.7.0)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShoveStyle {
+    Chamfer45,
+    Orthogonal,
+}
+
+fn default_shove_style() -> ShoveStyle {
+    ShoveStyle::Chamfer45
+}
+
+fn default_max_cascade() -> usize {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShoveRequest {
+    pub net: String,
+    pub layer: String,
+    pub width: f64,
+    pub start: Point,
+    pub end: Point,
+    #[serde(default = "default_shove_style")]
+    pub style: ShoveStyle,
+    pub max_displacement_mm: Option<f64>,
+    #[serde(default = "default_max_cascade")]
+    pub max_cascade_depth: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShoveBlockReason {
+    InvalidInput { detail: String },
+    UnknownLayer { layer: String },
+    AggressorOutOfBounds,
+    AggressorHitsKeepout,
+    AggressorHitsForeignPad { component_id: String, pin: usize, net: String },
+    AggressorHitsForeignVia { via_index: usize, net: String },
+    ForeignTracePinnedByBoardEdge { trace_index: usize, net: String },
+    ForeignTracePinnedByPad { trace_index: usize, net: String, component_id: String, pin: usize },
+    ForeignTracePinnedByVia { trace_index: usize, net: String, via_index: usize },
+    ForeignTracePinnedByKeepout { trace_index: usize, net: String },
+    MaxDisplacementExceeded { trace_index: usize, required_mm: f64, limit_mm: f64 },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShoveReport {
+    pub applied: bool,
+    pub inserted_trace_index: Option<usize>,
+    pub shoved_trace_count: usize,
+    pub shoved_trace_indices: Vec<usize>,
+    pub max_displacement_mm: f64,
+    pub total_displacement_mm: f64,
+    pub blocked_reason: Option<ShoveBlockReason>,
+    pub drc_errors_before: usize,
+    pub drc_errors_after: usize,
+    pub drc_delta: i32,
+}
+
+fn net_clearance_pair(project: &Project, net_a: &str, net_b: &str) -> f64 {
+    let mut clr = project.clearance;
+    for r in &project.rules.net_rules {
+        if r.net == net_a || r.net == net_b {
+            if let Some(c) = r.clearance {
+                clr = clr.max(c);
+            }
+        }
+    }
+    clr
+}
+
+fn seg_within_board(project: &Project, p0: Point, p1: Point, half_w: f64) -> bool {
+    let margin = project.clearance + half_w;
+    let ok = |p: Point| {
+        p.x >= margin - 1e-6
+            && p.x <= project.width - margin + 1e-6
+            && p.y >= margin - 1e-6
+            && p.y <= project.height - margin + 1e-6
+    };
+    ok(p0) && ok(p1)
+}
+
+fn check_segment_hard_obstacles(
+    project: &Project,
+    net: &str,
+    layer: &str,
+    width: f64,
+    p0: Point,
+    p1: Point,
+    victim_idx: Option<usize>,
+) -> Option<ShoveBlockReason> {
+    let half_w = width * 0.5;
+    if !seg_within_board(project, p0, p1, half_w) {
+        return Some(match victim_idx {
+            Some(ti) => ShoveBlockReason::ForeignTracePinnedByBoardEdge {
+                trace_index: ti,
+                net: net.to_string(),
+            },
+            None => ShoveBlockReason::AggressorOutOfBounds,
+        });
+    }
+    for ko in &project.rules.keepouts {
+        if ko.layer == layer || ko.layer == "*" || ko.layer.eq_ignore_ascii_case("ALL") {
+            if segment_intersects_aabb(
+                p0,
+                p1,
+                ko.x - half_w,
+                ko.y - half_w,
+                ko.x + ko.width + half_w,
+                ko.y + ko.height + half_w,
+            ) {
+                return Some(match victim_idx {
+                    Some(ti) => ShoveBlockReason::ForeignTracePinnedByKeepout {
+                        trace_index: ti,
+                        net: net.to_string(),
+                    },
+                    None => ShoveBlockReason::AggressorHitsKeepout,
+                });
+            }
+        }
+    }
+    let netlist = project.build_netlist();
+    for c in &project.components {
+        if c.dnp || !c.kind.is_physical() {
+            continue;
+        }
+        for (pin, pt, dia, _) in c.pad_positions() {
+            let pad_net = netlist
+                .pin_to_net
+                .get(&format!("{}:{pin}", c.id))
+                .cloned()
+                .unwrap_or_default();
+            if pad_net.is_empty() || pad_net == net {
+                continue;
+            }
+            let clr = net_clearance_pair(project, net, &pad_net);
+            if point_to_segment_dist(pt, p0, p1) + 1e-6 < dia * 0.5 + half_w + clr {
+                return Some(match victim_idx {
+                    Some(ti) => ShoveBlockReason::ForeignTracePinnedByPad {
+                        trace_index: ti,
+                        net: net.to_string(),
+                        component_id: c.id.clone(),
+                        pin,
+                    },
+                    None => ShoveBlockReason::AggressorHitsForeignPad {
+                        component_id: c.id.clone(),
+                        pin,
+                        net: pad_net,
+                    },
+                });
+            }
+        }
+    }
+    for (vi, via) in project.vias.iter().enumerate() {
+        if via.net == net {
+            continue;
+        }
+        let clr = net_clearance_pair(project, net, &via.net);
+        let vpt = Point::new(via.x, via.y);
+        if point_to_segment_dist(vpt, p0, p1) + 1e-6 < via.diameter * 0.5 + half_w + clr {
+            return Some(match victim_idx {
+                Some(ti) => ShoveBlockReason::ForeignTracePinnedByVia {
+                    trace_index: ti,
+                    net: net.to_string(),
+                    via_index: vi,
+                },
+                None => ShoveBlockReason::AggressorHitsForeignVia {
+                    via_index: vi,
+                    net: via.net.clone(),
+                },
+            });
+        }
+    }
+    None
+}
+
+fn clean_polyline_safe(pts: &[Point]) -> Vec<Point> {
+    let mut out: Vec<Point> = Vec::with_capacity(pts.len());
+    for &p in pts {
+        if let Some(&last) = out.last() {
+            if last.dist(p) < 1e-5 {
+                continue;
+            }
+        }
+        out.push(p);
+    }
+    out
+}
+
+/// Interactive push-and-shove trace router: inserts an aggressor trace segment and
+/// displaces conflicting same-layer foreign-net traces with 45° or orthogonal dog-legs.
+/// Rolls back atomically if any displaced trace is pinned by board edges, pads, vias, or keepouts.
+pub fn shove_route_segment(project: &mut Project, req: &ShoveRequest) -> ShoveReport {
+    let drc_before = run_drc(project)
+        .iter()
+        .filter(|f| f.severity == "error")
+        .count();
+
+    let reject = |reason: ShoveBlockReason| ShoveReport {
+        applied: false,
+        inserted_trace_index: None,
+        shoved_trace_count: 0,
+        shoved_trace_indices: Vec::new(),
+        max_displacement_mm: 0.0,
+        total_displacement_mm: 0.0,
+        blocked_reason: Some(reason),
+        drc_errors_before: drc_before,
+        drc_errors_after: drc_before,
+        drc_delta: 0,
+    };
+
+    if req.net.trim().is_empty()
+        || !req.width.is_finite()
+        || req.width < project.min_width
+        || !req.start.x.is_finite()
+        || !req.start.y.is_finite()
+        || !req.end.x.is_finite()
+        || !req.end.y.is_finite()
+    {
+        return reject(ShoveBlockReason::InvalidInput {
+            detail: "Invalid net, width, or non-finite coordinates".into(),
+        });
+    }
+    let seg_len = req.start.dist(req.end);
+    if seg_len <= 1e-6 {
+        return reject(ShoveBlockReason::InvalidInput {
+            detail: "Trace segment length must be > 0".into(),
+        });
+    }
+    if !layer_list(project).iter().any(|l| l == &req.layer) {
+        return reject(ShoveBlockReason::UnknownLayer {
+            layer: req.layer.clone(),
+        });
+    }
+    if let Some(reason) =
+        check_segment_hard_obstacles(project, &req.net, &req.layer, req.width, req.start, req.end, None)
+    {
+        return reject(reason);
+    }
+
+    let ux = (req.end.x - req.start.x) / seg_len;
+    let uy = (req.end.y - req.start.y) / seg_len;
+    let nx = -uy;
+    let ny = ux;
+
+    let mut working = project.clone();
+    let mut shoved_indices: Vec<usize> = Vec::new();
+    let mut max_disp = 0.0f64;
+    let mut total_disp = 0.0f64;
+
+    for ti in 0..working.traces.len() {
+        let tr = working.traces[ti].clone();
+        if tr.layer != req.layer || tr.net == req.net || tr.points.len() < 2 {
+            continue;
+        }
+        let clr = net_clearance_pair(&working, &req.net, &tr.net);
+        let min_center = 0.5 * (req.width + tr.width) + clr + 0.02;
+
+        let mut modified = false;
+        let mut new_pts: Vec<Point> = Vec::new();
+        let mut trace_disp = 0.0f64;
+
+        for seg in tr.points.windows(2) {
+            let p0 = seg[0];
+            let p1 = seg[1];
+            let d_seg = segment_to_segment_dist(req.start, req.end, p0, p1);
+            if d_seg + 1e-6 >= min_center {
+                if new_pts.is_empty() {
+                    new_pts.push(p0);
+                }
+                new_pts.push(p1);
+                continue;
+            }
+
+            // Project p0, p1 onto aggressor normal
+            let n0 = (p0.x - req.start.x) * nx + (p0.y - req.start.y) * ny;
+            let n1 = (p1.x - req.start.x) * nx + (p1.y - req.start.y) * ny;
+            let need_pos = (min_center - n0.min(n1)).max(0.0);
+            let need_neg = (min_center + n0.max(n1)).max(0.0);
+
+            let sides = if need_pos <= need_neg {
+                [(1.0, need_pos), (-1.0, need_neg)]
+            } else {
+                [(-1.0, need_neg), (1.0, need_pos)]
+            };
+
+            let mut resolved_poly: Option<(Vec<Point>, f64)> = None;
+            let mut last_reason: Option<ShoveBlockReason> = None;
+
+            for (sign, disp) in sides {
+                if let Some(lim) = req.max_displacement_mm {
+                    if disp > lim + 1e-6 {
+                        last_reason = Some(ShoveBlockReason::MaxDisplacementExceeded {
+                            trace_index: ti,
+                            required_mm: disp,
+                            limit_mm: lim,
+                        });
+                        continue;
+                    }
+                }
+                let vx = p1.x - p0.x;
+                let vy = p1.y - p0.y;
+                let vlen = vx.hypot(vy).max(1e-9);
+                let t0 = (p0.x - req.start.x) * ux + (p0.y - req.start.y) * uy;
+                let t1 = (p1.x - req.start.x) * ux + (p1.y - req.start.y) * uy;
+                let corr_min = -min_center;
+                let corr_max = seg_len + min_center;
+                let shift_x = sign * nx * disp;
+                let shift_y = sign * ny * disp;
+
+                let cand = if (t0 < corr_min && t1 > corr_max) || (t1 < corr_min && t0 > corr_max) {
+                    let s_lo = ((corr_min - t0) / (t1 - t0)).clamp(0.05, 0.95);
+                    let s_hi = ((corr_max - t0) / (t1 - t0)).clamp(0.05, 0.95);
+                    let (sa, sb) = if s_lo <= s_hi { (s_lo, s_hi) } else { (s_hi, s_lo) };
+                    let ramp = match req.style {
+                        ShoveStyle::Chamfer45 => (disp / vlen).min(0.15),
+                        ShoveStyle::Orthogonal => 0.0,
+                    };
+                    let s_enter = (sa - ramp).max(0.02);
+                    let s_exit = (sb + ramp).min(0.98);
+                    let lerp = |s: f64| Point::new(p0.x + vx * s, p0.y + vy * s);
+                    let a_in = lerp(s_enter);
+                    let a_off = lerp(sa);
+                    let b_off = lerp(sb);
+                    let b_out = lerp(s_exit);
+                    clean_polyline_safe(&[
+                        p0,
+                        a_in,
+                        Point::new(a_off.x + shift_x, a_off.y + shift_y),
+                        Point::new(b_off.x + shift_x, b_off.y + shift_y),
+                        b_out,
+                        p1,
+                    ])
+                } else {
+                    clean_polyline_safe(&[
+                        Point::new(p0.x + shift_x, p0.y + shift_y),
+                        Point::new(p1.x + shift_x, p1.y + shift_y),
+                    ])
+                };
+
+                // Validate every sub-segment of the candidate against board edges, keepouts, pads, vias
+                let mut blocked: Option<ShoveBlockReason> = None;
+                for w in cand.windows(2) {
+                    if let Some(r) = check_segment_hard_obstacles(
+                        &working,
+                        &tr.net,
+                        &tr.layer,
+                        tr.width,
+                        w[0],
+                        w[1],
+                        Some(ti),
+                    ) {
+                        blocked = Some(r);
+                        break;
+                    }
+                }
+                if let Some(r) = blocked {
+                    last_reason = Some(r);
+                    continue;
+                }
+                resolved_poly = Some((cand, disp));
+                break;
+            }
+
+            match resolved_poly {
+                Some((poly, disp)) => {
+                    if new_pts.is_empty() {
+                        new_pts.extend(poly);
+                    } else {
+                        new_pts.extend(poly.into_iter().skip(1));
+                    }
+                    modified = true;
+                    trace_disp = trace_disp.max(disp);
+                }
+                None => {
+                    return reject(last_reason.unwrap_or(
+                        ShoveBlockReason::ForeignTracePinnedByBoardEdge {
+                            trace_index: ti,
+                            net: tr.net.clone(),
+                        },
+                    ));
+                }
+            }
+        }
+
+        if modified {
+            working.traces[ti].points = clean_polyline_safe(&new_pts);
+            shoved_indices.push(ti);
+            max_disp = max_disp.max(trace_disp);
+            total_disp += trace_disp;
+        }
+    }
+
+    let inserted_idx = working.traces.len();
+    working.traces.push(Trace {
+        net: req.net.clone(),
+        layer: req.layer.clone(),
+        width: req.width,
+        points: vec![req.start, req.end],
+    });
+
+    let drc_after = run_drc(&working)
+        .iter()
+        .filter(|f| f.severity == "error")
+        .count();
+
+    *project = working;
+    ShoveReport {
+        applied: true,
+        inserted_trace_index: Some(inserted_idx),
+        shoved_trace_count: shoved_indices.len(),
+        shoved_trace_indices: shoved_indices,
+        max_displacement_mm: max_disp,
+        total_displacement_mm: total_disp,
+        blocked_reason: None,
+        drc_errors_before: drc_before,
+        drc_errors_after: drc_after,
+        drc_delta: drc_after as i32 - drc_before as i32,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1403,5 +1829,93 @@ mod tests {
         let fill = generate_zone_fill(&proj, &zone, 1.0);
         assert!(!fill.cells.is_empty());
         assert!(!fill.thermals.is_empty());
+    }
+
+    #[test]
+    fn shove_resolves_clearance_conflict_with_dogleg() {
+        let mut proj = Project {
+            version: 2,
+            title: "Shove Test".into(),
+            width: 60.0,
+            height: 40.0,
+            clearance: 0.25,
+            min_width: 0.25,
+            layers: default_layers_4(),
+            components: vec![],
+            wires: vec![],
+            traces: vec![Trace {
+                net: "SIG_B".into(),
+                layer: "F.Cu".into(),
+                width: 0.3,
+                points: vec![Point::new(5.0, 20.0), Point::new(50.0, 20.0)],
+            }],
+            vias: vec![],
+            zones: vec![],
+            rules: DesignRules::default(),
+        };
+        let req = ShoveRequest {
+            net: "SIG_A".into(),
+            layer: "F.Cu".into(),
+            width: 0.3,
+            start: Point::new(15.0, 20.1),
+            end: Point::new(35.0, 20.1),
+            style: ShoveStyle::Chamfer45,
+            max_displacement_mm: None,
+            max_cascade_depth: 1,
+        };
+        let rep = shove_route_segment(&mut proj, &req);
+        assert!(rep.applied, "Expected shove to succeed: {:?}", rep.blocked_reason);
+        assert_eq!(rep.shoved_trace_count, 1);
+        assert!(rep.max_displacement_mm >= 0.45);
+        assert_eq!(rep.drc_errors_after, 0);
+        assert!(proj.traces[0].points.len() >= 4, "Expected dog-leg vertices inserted");
+    }
+
+    #[test]
+    fn shove_refuses_when_foreign_trace_pinned_by_board_edge() {
+        let mut proj = Project {
+            version: 2,
+            title: "Pinned Shove Test".into(),
+            width: 60.0,
+            height: 40.0,
+            clearance: 0.25,
+            min_width: 0.25,
+            layers: default_layers_4(),
+            components: vec![],
+            wires: vec![],
+            traces: vec![Trace {
+                net: "SIG_B".into(),
+                layer: "F.Cu".into(),
+                width: 0.3,
+                points: vec![Point::new(5.0, 0.55), Point::new(45.0, 0.55)],
+            }],
+            vias: vec![],
+            zones: vec![],
+            rules: DesignRules {
+                net_rules: vec![],
+                keepouts: vec![KeepoutZone {
+                    layer: "F.Cu".into(),
+                    x: 4.0,
+                    y: 1.0,
+                    width: 45.0,
+                    height: 5.0,
+                }],
+            },
+        };
+        let orig_traces = proj.traces.clone();
+        let req = ShoveRequest {
+            net: "SIG_A".into(),
+            layer: "F.Cu".into(),
+            width: 0.3,
+            start: Point::new(15.0, 0.70),
+            end: Point::new(35.0, 0.70),
+            style: ShoveStyle::Orthogonal,
+            max_displacement_mm: None,
+            max_cascade_depth: 1,
+        };
+        let rep = shove_route_segment(&mut proj, &req);
+        assert!(!rep.applied, "Expected pinned trace shove to be refused");
+        assert!(rep.blocked_reason.is_some());
+        assert_eq!(proj.traces.len(), orig_traces.len());
     }
 }

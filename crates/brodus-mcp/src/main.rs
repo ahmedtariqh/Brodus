@@ -1,24 +1,35 @@
-use brodus_core::{Component, ComponentKind, CopperZone, Project, Wire};
+use brodus_core::{Component, ComponentKind, CopperZone, Point, Project, Wire};
 use brodus_pcb::{
     autoroute_project, export_centroid_csv, export_excellon_drill, export_gerber_layer,
-    export_kicad_pcb, generate_zone_fill, run_drc,
+    export_kicad_pcb, generate_zone_fill, run_drc, shove_route_segment, ShoveRequest, ShoveStyle,
 };
 use brodus_sim::mcu::McuCore;
+use brodus_sim::mcu_multi::{McuArch, MultiMcu};
+use brodus_sim::spice_parser::parse_spice_netlist;
 use brodus_sim::{
-    simulate_ac, simulate_dc, simulate_dc_sweep, simulate_mixed_signal, simulate_transient,
+    simulate_ac, simulate_dc, simulate_dc_sweep, simulate_mixed_signal,
+    simulate_mixed_signal_multi, simulate_transient, MixedSignalSession,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Write};
 
+struct LiveMcpSession {
+    session: MixedSignalSession,
+    mcu: MultiMcu,
+    last_uart_len: usize,
+}
+
 struct McpState {
     project: Project,
+    live_session: Option<LiveMcpSession>,
 }
 
 impl Default for McpState {
     fn default() -> Self {
         Self {
             project: Project::demo_rc_filter(),
+            live_session: None,
         }
     }
 }
@@ -243,6 +254,79 @@ fn tool_definitions() -> Value {
             "name": "export_centroid",
             "description": "Exports a Pick-and-Place Centroid CSV file.",
             "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "spice_import_subckt",
+            "description": "Parses SPICE .cir/.subckt netlist text into Brodus components, wires, and nets, then runs ERC and optional DC check.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "spice": { "type": "string" },
+                    "replace": { "type": "boolean", "default": true },
+                    "run_dc": { "type": "boolean", "default": true }
+                },
+                "required": ["spice"]
+            }
+        },
+        {
+            "name": "pcb_shove_route",
+            "description": "Routes a PCB trace segment with interactive push-and-shove clearance resolution and returns updated traces plus DRC delta.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "net": { "type": "string" },
+                    "layer": { "type": "string", "default": "F.Cu" },
+                    "width_mm": { "type": "number", "default": 0.3 },
+                    "x1": { "type": "number" },
+                    "y1": { "type": "number" },
+                    "x2": { "type": "number" },
+                    "y2": { "type": "number" },
+                    "style": { "type": "string", "enum": ["chamfer_45", "orthogonal"], "default": "chamfer_45" },
+                    "max_displacement_mm": { "type": "number" },
+                    "max_cascade_depth": { "type": "integer", "default": 1 }
+                },
+                "required": ["net", "x1", "y1", "x2", "y2"]
+            }
+        },
+        {
+            "name": "sim_mcu_multi",
+            "description": "Runs mixed-signal MCU + SPICE simulation across AVR8, Arduino (.ino), ARM Cortex-M, PIC14, ESP32-C3 (RV32I), or ESP-IDF C.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "arch": {
+                        "type": "string",
+                        "enum": ["avr8", "arduino", "arm_cortex_m", "pic14", "esp32_rv32", "esp_idf"],
+                        "default": "avr8"
+                    },
+                    "hex": { "type": "string" },
+                    "source": { "type": "string" },
+                    "clock_hz": { "type": "number", "default": 1000000.0 },
+                    "step_s": { "type": "number", "default": 0.00001 },
+                    "duration_s": { "type": "number", "default": 0.0004 }
+                },
+                "required": ["arch"]
+            }
+        },
+        {
+            "name": "sim_live_step",
+            "description": "Advances a persistent live mixed-signal simulation session by N microseconds or milliseconds and returns node voltages, LED currents, GPIO states, and UART delta.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "delta_us": { "type": "number" },
+                    "delta_ms": { "type": "number" },
+                    "step_s": { "type": "number", "default": 0.00001 },
+                    "reset": { "type": "boolean", "default": false },
+                    "arch": { "type": "string", "default": "avr8" },
+                    "hex": { "type": "string" },
+                    "source": { "type": "string" },
+                    "clock_hz": { "type": "number", "default": 1000000.0 },
+                    "external_pin_b": { "type": "integer", "minimum": 0, "maximum": 255 },
+                    "button_id": { "type": "string" },
+                    "button_pressed": { "type": "boolean" }
+                }
+            }
         }
     ])
 }
@@ -250,8 +334,9 @@ fn tool_definitions() -> Value {
 fn call_tool(state: &mut McpState, name: &str, args: &Value) -> Result<Value, String> {
     match name {
         "catalog" => Ok(json!({
-            "components": ["R","C","L","D","Q","M","U","MCU","GATE","V","P","S","I","J","G","N"],
-            "demos": ["rc_filter", "diode_rectifier", "opamp_inverter", "mcu_blink_rc"]
+            "components": ["R","C","L","D","LED","Q","M","MP","U","MCU","GATE","SW","V","P","S","I","J","G","N"],
+            "demos": ["rc_filter", "diode_rectifier", "opamp_inverter", "mcu_blink_rc", "mcu_3d_live", "mosfet_switch"],
+            "mcu_architectures": ["avr8", "arduino", "arm_cortex_m", "pic14", "esp32_rv32", "esp_idf"]
         })),
         "project_load_demo" => {
             let demo = args
@@ -263,6 +348,8 @@ fn call_tool(state: &mut McpState, name: &str, args: &Value) -> Result<Value, St
                 "diode_rectifier" => Project::demo_diode_rectifier(),
                 "opamp_inverter" => Project::demo_opamp_inverter(),
                 "mcu_blink_rc" => Project::demo_mcu_blink_rc(),
+                "mcu_3d_live" => Project::demo_mcu_3d_live(),
+                "mosfet_switch" => Project::demo_mosfet_switch(),
                 other => return Err(format!("Unknown demo project: '{other}'")),
             };
             Ok(json!({ "loaded": demo, "title": state.project.title }))
@@ -450,6 +537,209 @@ fn call_tool(state: &mut McpState, name: &str, args: &Value) -> Result<Value, St
         }
         "export_excellon" => Ok(json!({ "excellon": export_excellon_drill(&state.project) })),
         "export_centroid" => Ok(json!({ "centroid_csv": export_centroid_csv(&state.project) })),
+        "spice_import_subckt" => {
+            let spice = args
+                .get("spice")
+                .and_then(Value::as_str)
+                .ok_or("Missing 'spice' netlist string")?;
+            let replace = args.get("replace").and_then(Value::as_bool).unwrap_or(true);
+            let run_dc = args.get("run_dc").and_then(Value::as_bool).unwrap_or(true);
+            let summary = parse_spice_netlist(spice)?;
+            if replace {
+                state.project = summary.project;
+                state.live_session = None;
+            } else {
+                state.project.components.extend(summary.project.components);
+                state.project.wires.extend(summary.project.wires);
+                state.live_session = None;
+            }
+            let erc = state.project.run_erc();
+            let dc = if run_dc {
+                simulate_dc(&state.project).ok()
+            } else {
+                None
+            };
+            Ok(json!({
+                "ok": true,
+                "components_added": summary.components_added,
+                "wires_added": summary.wires_added,
+                "subckts": summary.subckts,
+                "erc": erc,
+                "dc": dc
+            }))
+        }
+        "pcb_shove_route" => {
+            let net = args
+                .get("net")
+                .and_then(Value::as_str)
+                .ok_or("Missing 'net'")?
+                .to_string();
+            let layer = args
+                .get("layer")
+                .and_then(Value::as_str)
+                .unwrap_or("F.Cu")
+                .to_string();
+            let width = args
+                .get("width_mm")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(0.3);
+            let x1 = args.get("x1").and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or("Missing finite 'x1'")?;
+            let y1 = args.get("y1").and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or("Missing finite 'y1'")?;
+            let x2 = args.get("x2").and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or("Missing finite 'x2'")?;
+            let y2 = args.get("y2").and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or("Missing finite 'y2'")?;
+            let style = match args.get("style").and_then(Value::as_str).unwrap_or("chamfer_45") {
+                "orthogonal" => ShoveStyle::Orthogonal,
+                _ => ShoveStyle::Chamfer45,
+            };
+            let max_displacement_mm = args
+                .get("max_displacement_mm")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v > 0.0);
+            let max_cascade_depth = args
+                .get("max_cascade_depth")
+                .and_then(Value::as_u64)
+                .unwrap_or(1) as usize;
+            let req = ShoveRequest {
+                net,
+                layer,
+                width,
+                start: Point::new(x1, y1),
+                end: Point::new(x2, y2),
+                style,
+                max_displacement_mm,
+                max_cascade_depth,
+            };
+            let report = shove_route_segment(&mut state.project, &req);
+            Ok(json!({
+                "report": report,
+                "traces": state.project.traces,
+                "drc": run_drc(&state.project)
+            }))
+        }
+        "sim_mcu_multi" => {
+            let arch_str = args.get("arch").and_then(Value::as_str).unwrap_or("avr8");
+            let arch = McuArch::from_name(arch_str)?;
+            let clock_hz = args
+                .get("clock_hz")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(1_000_000.0);
+            let step_s = args
+                .get("step_s")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(10e-6);
+            let duration_s = args
+                .get("duration_s")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(400e-6);
+            let payload = args
+                .get("hex")
+                .and_then(Value::as_str)
+                .or_else(|| args.get("source").and_then(Value::as_str));
+            let mut mcu = MultiMcu::from_arch_and_input(arch, payload, clock_hz)?;
+            let res = simulate_mixed_signal_multi(&state.project, &mut mcu, step_s, duration_s)
+                .map_err(|e| e.to_string())?;
+            Ok(json!({
+                "arch": arch,
+                "uart_output": res.uart_output,
+                "total_ticks": mcu.ticks(),
+                "gpio_out": mcu.gpio_out(),
+                "gpio_dir": mcu.gpio_dir(),
+                "port_b_history": res.port_b_history,
+                "analog_nodes": res.traces
+            }))
+        }
+        "sim_live_step" => {
+            let delta_s = if let Some(us) = args.get("delta_us").and_then(Value::as_f64) {
+                if !us.is_finite() || us <= 0.0 {
+                    return Err("'delta_us' must be positive finite".into());
+                }
+                us * 1e-6
+            } else if let Some(ms) = args.get("delta_ms").and_then(Value::as_f64) {
+                if !ms.is_finite() || ms <= 0.0 {
+                    return Err("'delta_ms' must be positive finite".into());
+                }
+                ms * 1e-3
+            } else {
+                100e-6
+            };
+            let delta_s = delta_s.min(0.5);
+            let step_s = args
+                .get("step_s")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(10e-6);
+            let reset = args.get("reset").and_then(Value::as_bool).unwrap_or(false);
+            if reset || state.live_session.is_none() {
+                let arch_str = args.get("arch").and_then(Value::as_str).unwrap_or("avr8");
+                let arch = McuArch::from_name(arch_str)?;
+                let clock_hz = args
+                    .get("clock_hz")
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(1_000_000.0);
+                let payload = args
+                    .get("hex")
+                    .and_then(Value::as_str)
+                    .or_else(|| args.get("source").and_then(Value::as_str));
+                let mcu = MultiMcu::from_arch_and_input(arch, payload, clock_hz)?;
+                let session = MixedSignalSession::new(&state.project, step_s)
+                    .map_err(|e| e.to_string())?;
+                state.live_session = Some(LiveMcpSession {
+                    session,
+                    mcu,
+                    last_uart_len: 0,
+                });
+            }
+            let live = state
+                .live_session
+                .as_mut()
+                .ok_or("Live simulation session unavailable")?;
+            if let Some(ext) = args.get("external_pin_b").and_then(Value::as_u64) {
+                live.mcu.set_external_port((ext & 0xFF) as u8);
+            }
+            if let (Some(bid), Some(pressed)) = (
+                args.get("button_id").and_then(Value::as_str),
+                args.get("button_pressed").and_then(Value::as_bool),
+            ) {
+                live.session.set_button_pressed(bid, pressed);
+            }
+            let n_steps = ((delta_s / live.session.step_s).ceil() as usize).clamp(1, 5000);
+            for _ in 0..n_steps {
+                live.session
+                    .step_multi(&mut live.mcu)
+                    .map_err(|e| e.to_string())?;
+            }
+            let uart_full = live.mcu.uart_string();
+            let uart_delta = if live.last_uart_len <= uart_full.len() {
+                uart_full[live.last_uart_len..].to_string()
+            } else {
+                uart_full.clone()
+            };
+            live.last_uart_len = uart_full.len();
+            let led_currents_ma: BTreeMap<String, f64> = live
+                .session
+                .led_currents()
+                .into_iter()
+                .map(|(k, v)| (k, v * 1000.0))
+                .collect();
+            Ok(json!({
+                "time_s": live.session.t_s,
+                "arch": live.mcu.arch(),
+                "node_voltages": live.session.node_voltages(),
+                "led_currents_ma": led_currents_ma,
+                "mcu_gpio": {
+                    "dir": live.mcu.gpio_dir(),
+                    "out": live.mcu.gpio_out(),
+                    "in": live.mcu.gpio_in()
+                },
+                "uart_delta": uart_delta,
+                "total_ticks": live.mcu.ticks()
+            }))
+        }
         _ => Err(format!("Unknown tool: {name}")),
     }
 }
@@ -640,7 +930,7 @@ mod tests {
     fn mcp_full_editing_sim_and_manufacturing_roundtrip() {
         let mut state = McpState::default();
         let list = handle_request(&mut state, &json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 24);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 28);
 
         let add = handle_request(&mut state, &json!({
             "jsonrpc":"2.0","id":2,"method":"tools/call",
@@ -665,5 +955,41 @@ mod tests {
             "params":{"name":"export_excellon","arguments":{}}
         })).unwrap();
         assert!(drl["result"]["content"][0]["text"].as_str().unwrap().contains("METRIC,TZ"));
+    }
+
+    #[test]
+    fn mcp_v07_multi_mcu_spice_shove_and_live_step() {
+        let mut state = McpState::default();
+        // 1. Load live 3D board & run ARM Cortex-M multi-MCU sim
+        let _ = handle_request(&mut state, &json!({
+            "jsonrpc":"2.0","id":10,"method":"tools/call",
+            "params":{"name":"project_load_demo","arguments":{"demo":"mcu_3d_live"}}
+        })).unwrap();
+        let arm = handle_request(&mut state, &json!({
+            "jsonrpc":"2.0","id":11,"method":"tools/call",
+            "params":{"name":"sim_mcu_multi","arguments":{"arch":"arm_cortex_m","duration_s":0.0002}}
+        })).unwrap();
+        assert!(arm["result"]["content"][0]["text"].as_str().unwrap().contains("ARM\n"));
+
+        // 2. Live step with ESP32-C3 RV32I
+        let step = handle_request(&mut state, &json!({
+            "jsonrpc":"2.0","id":12,"method":"tools/call",
+            "params":{"name":"sim_live_step","arguments":{"reset":true,"arch":"esp32_rv32","delta_us":200.0}}
+        })).unwrap();
+        assert!(step["result"]["content"][0]["text"].as_str().unwrap().contains("ESP\n"));
+
+        // 3. Push-and-shove route
+        let shove = handle_request(&mut state, &json!({
+            "jsonrpc":"2.0","id":13,"method":"tools/call",
+            "params":{"name":"pcb_shove_route","arguments":{"net":"SIG_X","layer":"F.Cu","width_mm":0.3,"x1":10.0,"y1":5.0,"x2":25.0,"y2":5.0}}
+        })).unwrap();
+        assert!(shove["result"]["isError"].is_null());
+
+        // 4. SPICE .subckt import
+        let imp = handle_request(&mut state, &json!({
+            "jsonrpc":"2.0","id":14,"method":"tools/call",
+            "params":{"name":"spice_import_subckt","arguments":{"spice":".SUBCKT D1 A B\nR1 A B 1k\n.ENDS\nV1 IN 0 DC 5\nX1 IN OUT D1\nR2 OUT 0 1k\n"}}
+        })).unwrap();
+        assert!(imp["result"]["content"][0]["text"].as_str().unwrap().contains("D1"));
     }
 }

@@ -69,6 +69,73 @@ jobs:
           cp target/release/brodus-mcp dist/
           cp LICENSE README.md docs/rust-architecture.md dist/
           tar -czf "out/brodus-${GITHUB_REF_NAME}-${{ matrix.target_name }}.tar.gz" -C dist .
+      - name: Build Linux .deb installer
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          RAW_VER="${GITHUB_REF_NAME#v}"
+          VERSION="${RAW_VER%%-*}"
+          PKG_DIR="pkg-deb/brodus_${VERSION}_amd64"
+          mkdir -p "${PKG_DIR}/DEBIAN" \
+                   "${PKG_DIR}/usr/bin" \
+                   "${PKG_DIR}/usr/share/applications" \
+                   out
+          cp target/release/brodus-app "${PKG_DIR}/usr/bin/brodus-app"
+          cp target/release/brodus-mcp "${PKG_DIR}/usr/bin/brodus-mcp"
+          chmod 0755 "${PKG_DIR}/usr/bin/brodus-app" "${PKG_DIR}/usr/bin/brodus-mcp"
+          cat > "${PKG_DIR}/DEBIAN/control" <<EOF
+          Package: brodus
+          Version: ${VERSION}
+          Section: electronics
+          Priority: optional
+          Architecture: amd64
+          Maintainer: Brodus Maintainers <dev@brodus.local>
+          Depends: libc6, libgtk-3-0, libxcb-render0, libxcb-shape0, libxcb-xfixes0, libxkbcommon0
+          Description: Brodus Rust EDA Workbench (schematic, PCB, live 3D simulation, multi-MCU, MCP)
+          EOF
+          cat > "${PKG_DIR}/usr/share/applications/brodus.desktop" <<EOF
+          [Desktop Entry]
+          Type=Application
+          Name=Brodus
+          Comment=Rust EDA Workbench for Schematic, PCB, Live 3D View & Multi-MCU Simulation
+          Exec=/usr/bin/brodus-app
+          Terminal=false
+          Categories=Development;Electronics;Engineering;
+          EOF
+          dpkg-deb --build --root-owner-group "${PKG_DIR}" "out/brodus_${VERSION}_amd64.deb"
+      - name: Build macOS .app bundle & .dmg installer
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          RAW_VER="${GITHUB_REF_NAME#v}"
+          VERSION="${RAW_VER%%-*}"
+          APP_DIR="pkg-mac/Brodus.app"
+          mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources" out
+          cp target/release/brodus-app "${APP_DIR}/Contents/MacOS/brodus-app"
+          cp target/release/brodus-mcp "${APP_DIR}/Contents/MacOS/brodus-mcp"
+          chmod 0755 "${APP_DIR}/Contents/MacOS/brodus-app" "${APP_DIR}/Contents/MacOS/brodus-mcp"
+          cat > "${APP_DIR}/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>Brodus</string>
+            <key>CFBundleDisplayName</key><string>Brodus</string>
+            <key>CFBundleIdentifier</key><string>io.github.ahmedtariqh.brodus</string>
+            <key>CFBundleVersion</key><string>${VERSION}</string>
+            <key>CFBundleShortVersionString</key><string>${VERSION}</string>
+            <key>CFBundleExecutable</key><string>brodus-app</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          EOF
+          codesign --force --deep --sign - "${APP_DIR}"
+          ln -s /Applications pkg-mac/Applications
+          hdiutil create -volname "Brodus ${GITHUB_REF_NAME}" \
+            -srcfolder pkg-mac \
+            -ov -format UDZO \
+            "out/Brodus-${GITHUB_REF_NAME}-macos-arm64.dmg"
       - name: Package Windows zip
         if: runner.os == 'Windows'
         shell: pwsh
@@ -78,6 +145,56 @@ jobs:
           Copy-Item target/release/brodus-mcp.exe dist/
           Copy-Item LICENSE, README.md, docs/rust-architecture.md dist/
           Compress-Archive -Path dist/* -DestinationPath "out/brodus-$env:GITHUB_REF_NAME-${{ matrix.target_name }}.zip"
+      - name: Build Windows .msi installer (WiX 3.14)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $rawVer = $env:GITHUB_REF_NAME.TrimStart('v')
+          $version = ($rawVer -split '-')[0]
+          $wixBin = if ($env:WIX) { Join-Path $env:WIX "bin" } else { "C:\Program Files (x86)\WiX Toolset v3.14\bin" }
+          if (-not (Test-Path (Join-Path $wixBin "candle.exe"))) {
+            throw "WiX candle.exe not found at $wixBin"
+          }
+          $env:Path = "$wixBin;$env:Path"
+          New-Item -ItemType Directory -Force -Path pkg-win, out | Out-Null
+          @"
+          <?xml version="1.0" encoding="UTF-8"?>
+          <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+            <Product Id="*" Name="Brodus" Language="1033" Version="$version.0"
+                     Manufacturer="Brodus" UpgradeCode="6F7B1E42-9D1C-4C2B-9A3E-8E7A2A1B4C5D">
+              <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" Platform="x64"/>
+              <MajorUpgrade DowngradeErrorMessage="A newer version of Brodus is already installed."/>
+              <MediaTemplate EmbedCab="yes"/>
+              <Directory Id="TARGETDIR" Name="SourceDir">
+                <Directory Id="ProgramFiles64Folder">
+                  <Directory Id="INSTALLFOLDER" Name="Brodus">
+                    <Component Id="MainBinaries" Guid="B8C2D4E6-1F3A-4B5C-8D7E-9F0A1B2C3D4E" Win64="yes">
+                      <File Id="BrodusAppExe" Source="target\release\brodus-app.exe" KeyPath="yes"/>
+                      <File Id="BrodusMcpExe" Source="target\release\brodus-mcp.exe"/>
+                      <File Id="LicenseFile" Source="LICENSE"/>
+                    </Component>
+                  </Directory>
+                </Directory>
+                <Directory Id="ProgramMenuFolder">
+                  <Directory Id="AppShortcutDir" Name="Brodus">
+                    <Component Id="StartMenuShortcut" Guid="C9D3E5F7-2A4B-4C6D-9E8F-0A1B2C3D4E5F">
+                      <Shortcut Id="BrodusShortcut" Name="Brodus" Target="[INSTALLFOLDER]brodus-app.exe"
+                                WorkingDirectory="INSTALLFOLDER"/>
+                      <RemoveFolder Id="RemoveAppShortcutDir" On="uninstall"/>
+                      <RegistryValue Root="HKCU" Key="Software\Brodus" Name="installed" Type="integer" Value="1" KeyPath="yes"/>
+                    </Component>
+                  </Directory>
+                </Directory>
+              </Directory>
+              <Feature Id="ProductFeature" Title="Brodus" Level="1">
+                <ComponentRef Id="MainBinaries"/>
+                <ComponentRef Id="StartMenuShortcut"/>
+              </Feature>
+            </Product>
+          </Wix>
+          "@ | Set-Content -Path pkg-win\brodus.wxs -Encoding UTF8
+          candle.exe -arch x64 pkg-win\brodus.wxs -o pkg-win\brodus.wixobj
+          light.exe -sice:ICE61 pkg-win\brodus.wixobj -o "out\Brodus-$env:GITHUB_REF_NAME-windows-x86_64.msi"
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.target_name }}
@@ -97,7 +214,7 @@ jobs:
       - name: Generate SHA256SUMS.txt
         run: |
           cd artifacts
-          sha256sum brodus-* > SHA256SUMS.txt
+          sha256sum brodus-* brodus_* Brodus-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - uses: softprops/action-gh-release@v2
         with:
@@ -105,4 +222,6 @@ jobs:
           prerelease: ${{ contains(github.ref_name, '-') }}
           files: |
             artifacts/brodus-*
+            artifacts/brodus_*
+            artifacts/Brodus-*
             artifacts/SHA256SUMS.txt

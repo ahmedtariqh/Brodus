@@ -1,7 +1,10 @@
 pub mod ihex;
 pub mod mcu;
+pub mod mcu_multi;
+pub mod spice_parser;
 
 use crate::mcu::McuCore;
+use crate::mcu_multi::MultiMcu;
 use brodus_core::{parse_eng_value, ComponentKind, Project};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -110,9 +113,10 @@ enum CompiledElem {
     Resistor { n1: usize, n2: usize, r: f64 },
     Capacitor { n1: usize, n2: usize, c: f64 },
     Inductor { n1: usize, n2: usize, l: f64, branch: usize },
-    Diode { n1: usize, n2: usize, is: f64, n_ideality: f64 },
+    Diode { n1: usize, n2: usize, is: f64, n_ideality: f64, led_id: Option<String> },
+    Switch { id: String, n1: usize, n2: usize, pressed: bool },
     BjtNpn { col: usize, base: usize, emit: usize, is: f64, bf: f64, br: f64 },
-    MosfetN { drain: usize, gate: usize, source: usize, kp: f64, vth: f64, lambda: f64 },
+    Mosfet { drain: usize, gate: usize, source: usize, kp: f64, vth: f64, lambda: f64, is_pmos: bool },
     OpAmp { inp: usize, inn: usize, out: usize, gain: f64, vrail: f64, rout: f64 },
     LogicGate { in1: usize, in2: usize, out: usize, op: GateOp, vdd: f64 },
     McuPin { node: usize, bit: u8 },
@@ -199,6 +203,30 @@ fn compile(project: &Project) -> Result<CompiledCircuit, SimError> {
                     n2,
                     is: DIODE_IS,
                     n_ideality: 1.0,
+                    led_id: None,
+                });
+            }
+            ComponentKind::Led => {
+                // LED forward-drop model (~1.8V at 15mA with n_ideality=2.2, is=1e-17)
+                elems.push(CompiledElem::Diode {
+                    n1,
+                    n2,
+                    is: 1e-17,
+                    n_ideality: 2.2,
+                    led_id: Some(c.id.clone()),
+                });
+            }
+            ComponentKind::PushButton => {
+                let pressed = c
+                    .parameters
+                    .get("pressed")
+                    .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                    .unwrap_or(false);
+                elems.push(CompiledElem::Switch {
+                    id: c.id.clone(),
+                    n1,
+                    n2,
+                    pressed,
                 });
             }
             ComponentKind::BjtNpn => {
@@ -217,15 +245,36 @@ fn compile(project: &Project) -> Result<CompiledCircuit, SimError> {
                     br: 1.0,
                 });
             }
-            ComponentKind::MosfetN => {
+            ComponentKind::MosfetN | ComponentKind::MosfetP => {
                 let n3 = pin_node(&c.id, 3);
-                elems.push(CompiledElem::MosfetN {
+                let is_pmos = matches!(c.kind, ComponentKind::MosfetP);
+                let kp_base = c
+                    .parameters
+                    .get("kp")
+                    .and_then(|s| parse_eng_value(s).ok())
+                    .unwrap_or(if is_pmos { 1e-3 } else { 2e-3 });
+                let w = c.parameters.get("w").and_then(|s| parse_eng_value(s).ok()).unwrap_or(1.0);
+                let l = c.parameters.get("l").and_then(|s| parse_eng_value(s).ok()).unwrap_or(1.0).max(1e-9);
+                let vth = c
+                    .parameters
+                    .get("vto")
+                    .or_else(|| c.parameters.get("vth"))
+                    .and_then(|s| parse_eng_value(s).ok())
+                    .map(f64::abs)
+                    .unwrap_or(1.5);
+                let lambda = c
+                    .parameters
+                    .get("lambda")
+                    .and_then(|s| parse_eng_value(s).ok())
+                    .unwrap_or(0.01);
+                elems.push(CompiledElem::Mosfet {
                     drain: n1,
                     gate: n2,
                     source: n3,
-                    kp: 2e-3,
-                    vth: 1.5,
-                    lambda: 0.01,
+                    kp: kp_base * (w / l),
+                    vth,
+                    lambda,
+                    is_pmos,
                 });
             }
             ComponentKind::OpAmp => {
@@ -534,7 +583,7 @@ fn solve_operating_step(
     prev_x: &[f64],
     dt: Option<f64>,
     time: f64,
-    mcu: Option<&McuCore>,
+    pin_driver: Option<&dyn Fn(u8) -> (f64, f64)>,
 ) -> Result<(Vec<f64>, usize, f64), SimError> {
     let dim = circuit.num_nodes + circuit.num_branches;
     let mut x = prev_x.to_vec();
@@ -554,11 +603,11 @@ fn solve_operating_step(
         }
 
         for elem in &circuit.elems {
-            match *elem {
-                CompiledElem::Resistor { n1, n2, r } => {
+            match elem {
+                &CompiledElem::Resistor { n1, n2, r } => {
                     stamp_g(&mut a, n1, n2, 1.0 / r);
                 }
-                CompiledElem::Capacitor { n1, n2, c } => {
+                &CompiledElem::Capacitor { n1, n2, c } => {
                     if let Some(step) = dt {
                         let geq = c / step;
                         let v_prev = node_v(prev_x, n1) - node_v(prev_x, n2);
@@ -566,7 +615,7 @@ fn solve_operating_step(
                         stamp_i(&mut b, n1, n2, -geq * v_prev);
                     }
                 }
-                CompiledElem::Inductor { n1, n2, l, branch } => {
+                &CompiledElem::Inductor { n1, n2, l, branch } => {
                     if let Some(step) = dt {
                         let req = l / step;
                         let i_prev = prev_x.get(branch).copied().unwrap_or(0.0);
@@ -585,10 +634,11 @@ fn solve_operating_step(
                     }
                 }
                 CompiledElem::Diode {
-                    n1,
-                    n2,
-                    is,
-                    n_ideality,
+                    n1: &n1,
+                    n2: &n2,
+                    is: &is,
+                    n_ideality: &n_ideality,
+                    ..
                 } => {
                     let vd = node_v(&x, n1) - node_v(&x, n2);
                     let (id, gd) = junction_iv(vd, is, n_ideality * VT);
@@ -596,7 +646,11 @@ fn solve_operating_step(
                     stamp_g(&mut a, n1, n2, gd);
                     stamp_i(&mut b, n1, n2, ieq);
                 }
-                CompiledElem::BjtNpn {
+                CompiledElem::Switch { n1: &n1, n2: &n2, pressed: &pressed, .. } => {
+                    let r = if pressed { 1.0 } else { 1e7 };
+                    stamp_g(&mut a, n1, n2, 1.0 / r);
+                }
+                &CompiledElem::BjtNpn {
                     col,
                     base,
                     emit,
@@ -641,36 +695,48 @@ fn solve_operating_step(
                         b[emit - 1] -= ie_eq;
                     }
                 }
-                CompiledElem::MosfetN {
+                &CompiledElem::Mosfet {
                     drain,
                     gate,
                     source,
                     kp,
                     vth,
                     lambda,
+                    is_pmos,
                 } => {
-                    let vgs = node_v(&x, gate) - node_v(&x, source);
-                    let vds = (node_v(&x, drain) - node_v(&x, source)).max(0.0);
-                    let (id, gm, gds) = if vgs <= vth {
-                        (0.0, 0.0, GMIN)
-                    } else if vds < vgs - vth {
-                        let id = kp * ((vgs - vth) * vds - 0.5 * vds * vds);
-                        let gm = kp * vds;
-                        let gds = kp * (vgs - vth - vds) + GMIN;
-                        (id, gm, gds)
+                    let s = if is_pmos { -1.0 } else { 1.0 };
+                    let raw_vgs = s * (node_v(&x, gate) - node_v(&x, source));
+                    let raw_vds = s * (node_v(&x, drain) - node_v(&x, source));
+                    let (d_eff, s_eff, vgs, vds, rev) = if raw_vds < 0.0 {
+                        (source, drain, raw_vgs - raw_vds, -raw_vds, -1.0)
                     } else {
-                        let ov = vgs - vth;
-                        let id = 0.5 * kp * ov * ov * (1.0 + lambda * vds);
-                        let gm = kp * ov * (1.0 + lambda * vds);
-                        let gds = 0.5 * kp * ov * ov * lambda + GMIN;
-                        (id, gm, gds)
+                        (drain, source, raw_vgs, raw_vds, 1.0)
                     };
-                    let ieq = id - gm * vgs - gds * vds;
-                    stamp_g(&mut a, drain, source, gds);
-                    stamp_vccs(&mut a, drain, source, gate, source, gm);
-                    stamp_i(&mut b, drain, source, ieq);
+                    let vov = vgs - vth;
+                    let (id_p, gm, gds) = if vov <= 0.0 {
+                        (GMIN * vds, 0.0, GMIN)
+                    } else if vds < vov {
+                        let quad = vov * vds - 0.5 * vds * vds;
+                        let clm = 1.0 + lambda * vds;
+                        let id_p = kp * quad * clm + GMIN * vds;
+                        let gm = kp * vds * clm;
+                        let gds = kp * (vov - vds) * clm + kp * lambda * quad + GMIN;
+                        (id_p, gm, gds)
+                    } else {
+                        let clm = 1.0 + lambda * vds;
+                        let id_p = 0.5 * kp * vov * vov * clm + GMIN * vds;
+                        let gm = kp * vov * clm;
+                        let gds = 0.5 * kp * vov * vov * lambda + GMIN;
+                        (id_p, gm, gds)
+                    };
+                    let _ = rev;
+                    let ieq_p = id_p - gm * vgs - gds * vds;
+                    // For PMOS (s=-1), Id enters source (leaves drain with -id_p), signs cancel in G and flip in b
+                    stamp_g(&mut a, d_eff, s_eff, gds);
+                    stamp_vccs(&mut a, d_eff, s_eff, gate, s_eff, gm);
+                    stamp_i(&mut b, d_eff, s_eff, s * ieq_p);
                 }
-                CompiledElem::OpAmp {
+                &CompiledElem::OpAmp {
                     inp,
                     inn,
                     out,
@@ -692,7 +758,7 @@ fn solve_operating_step(
                         b[out - 1] += g_o * (v_target - g_eff * vdiff);
                     }
                 }
-                CompiledElem::LogicGate {
+                &CompiledElem::LogicGate {
                     in1,
                     in2,
                     out,
@@ -718,19 +784,19 @@ fn solve_operating_step(
                         b[out - 1] += g_o * v_out;
                     }
                 }
-                CompiledElem::McuPin { node, bit } => {
-                    let (v_th, g_drv) = mcu
-                        .map(|m| m.pin_drive(bit))
+                &CompiledElem::McuPin { node, bit } => {
+                    let (v_th, g_drv) = pin_driver
+                        .map(|f| f(bit))
                         .unwrap_or((0.0, 1e-7));
                     stamp_g(&mut a, node, 0, g_drv);
                     if node > 0 {
                         b[node - 1] += g_drv * v_th;
                     }
                 }
-                CompiledElem::VoltageDc { n1, n2, v, branch, .. } => {
+                &CompiledElem::VoltageDc { n1, n2, v, branch, .. } => {
                     stamp_v(&mut a, &mut b, n1, n2, branch, v);
                 }
-                CompiledElem::VoltagePulse {
+                &CompiledElem::VoltagePulse {
                     n1,
                     n2,
                     v_hi,
@@ -744,7 +810,7 @@ fn solve_operating_step(
                     };
                     stamp_v(&mut a, &mut b, n1, n2, branch, v);
                 }
-                CompiledElem::VoltageSine {
+                &CompiledElem::VoltageSine {
                     n1,
                     n2,
                     amp,
@@ -759,7 +825,7 @@ fn solve_operating_step(
                     };
                     stamp_v(&mut a, &mut b, n1, n2, branch, v);
                 }
-                CompiledElem::CurrentDc { n1, n2, i } => {
+                &CompiledElem::CurrentDc { n1, n2, i } => {
                     stamp_i(&mut b, n1, n2, i);
                 }
             }
@@ -916,7 +982,7 @@ pub fn simulate_mixed_signal(
             mcu.step_instruction();
         }
         let (next_state, _, _) =
-            solve_operating_step(&circuit, &state, Some(step_s), t, Some(mcu))?;
+            solve_operating_step(&circuit, &state, Some(step_s), t, Some(&|bit| mcu.pin_drive(bit)))?;
         state = next_state;
 
         // Feed analog pin voltages back to MCU via Schmitt trigger
@@ -941,6 +1007,139 @@ pub fn simulate_mixed_signal(
         time,
         traces,
         uart_output: String::from_utf8_lossy(&mcu.uart_tx).to_string(),
+        port_b_history,
+        pin_b_history,
+    })
+}
+
+
+/// Stateful real-time mixed-signal session for Live 3D Simulation and MCP `sim_live_step`.
+pub struct MixedSignalSession {
+    circuit: CompiledCircuit,
+    state: Vec<f64>,
+    pub t_s: f64,
+    pub step_s: f64,
+}
+
+impl MixedSignalSession {
+    pub fn new(project: &Project, step_s: f64) -> Result<Self, SimError> {
+        if !step_s.is_finite() || step_s <= 0.0 {
+            return Err(SimError::InvalidParam("step_s must be positive finite".into()));
+        }
+        let circuit = compile(project)?;
+        let dim = circuit.num_nodes + circuit.num_branches;
+        Ok(Self {
+            circuit,
+            state: vec![0.0; dim],
+            t_s: 0.0,
+            step_s,
+        })
+    }
+
+    /// Toggle an interactive push-button switch inside the live circuit.
+    pub fn set_button_pressed(&mut self, comp_id: &str, pressed: bool) {
+        for elem in &mut self.circuit.elems {
+            if let CompiledElem::Switch { id, pressed: p, .. } = elem {
+                if id == comp_id {
+                    *p = pressed;
+                }
+            }
+        }
+    }
+
+    /// Advance one Backward-Euler analog step coupled with `MultiMcu` execution.
+    pub fn step_multi(&mut self, mcu: &mut MultiMcu) -> Result<BTreeMap<String, f64>, SimError> {
+        self.t_s += self.step_s;
+        let target_ticks = (self.t_s * mcu.clock_hz()).floor() as u64;
+        let mut budget = 0usize;
+        while mcu.ticks() < target_ticks && budget < 2048 {
+            mcu.step();
+            budget += 1;
+        }
+        let (next_state, _, _) = solve_operating_step(
+            &self.circuit,
+            &self.state,
+            Some(self.step_s),
+            self.t_s,
+            Some(&|bit| mcu.pin_drive(bit)),
+        )?;
+        self.state = next_state;
+
+        for elem in &self.circuit.elems {
+            if let CompiledElem::McuPin { node, bit } = *elem {
+                mcu.sample_analog_pin(bit, node_v(&self.state, node));
+            }
+        }
+        Ok(self.node_voltages())
+    }
+
+    /// Snapshot of all current node voltages keyed by net name.
+    pub fn node_voltages(&self) -> BTreeMap<String, f64> {
+        let mut map = BTreeMap::new();
+        map.insert("GND".to_string(), 0.0);
+        for i in 1..=self.circuit.num_nodes {
+            map.insert(self.circuit.node_names[i].clone(), self.state[i - 1]);
+        }
+        map
+    }
+
+    /// Compute live forward current (in Amps) for every LED component in the circuit.
+    pub fn led_currents(&self) -> BTreeMap<String, f64> {
+        let mut out = BTreeMap::new();
+        for elem in &self.circuit.elems {
+            if let CompiledElem::Diode {
+                n1,
+                n2,
+                is,
+                n_ideality,
+                led_id: Some(id),
+            } = elem
+            {
+                let vd = node_v(&self.state, *n1) - node_v(&self.state, *n2);
+                let (i_led, _) = junction_iv(vd, *is, *n_ideality * VT);
+                out.insert(id.clone(), i_led.max(0.0));
+            }
+        }
+        out
+    }
+}
+
+/// Runs mixed-signal co-simulation with ANY supported `MultiMcu` architecture
+/// (AVR8, Arduino .ino, ARM Cortex-M, PIC14, ESP32-C3 RV32I, ESP-IDF).
+pub fn simulate_mixed_signal_multi(
+    project: &Project,
+    mcu: &mut MultiMcu,
+    step_s: f64,
+    duration_s: f64,
+) -> Result<MixedSignalResult, SimError> {
+    if !step_s.is_finite() || step_s <= 0.0 || !duration_s.is_finite() || duration_s <= 0.0 {
+        return Err(SimError::InvalidParam(
+            "step_s and duration_s must be positive finite numbers".into(),
+        ));
+    }
+    let mut session = MixedSignalSession::new(project, step_s)?;
+    let steps = ((duration_s / step_s).ceil() as usize).clamp(1, 20_000);
+    let mut time = Vec::with_capacity(steps);
+    let mut traces: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    let mut port_b_history = Vec::with_capacity(steps);
+    let mut pin_b_history = Vec::with_capacity(steps);
+
+    for _ in 0..steps {
+        let voltages = session.step_multi(mcu)?;
+        time.push(session.t_s);
+        port_b_history.push(mcu.gpio_out());
+        pin_b_history.push((mcu.gpio_out() & mcu.gpio_dir()) | (mcu.gpio_in() & !mcu.gpio_dir()));
+        for (net, v) in voltages {
+            if net != "GND" {
+                traces.entry(net).or_default().push(v);
+            }
+        }
+    }
+
+    Ok(MixedSignalResult {
+        time,
+        traces,
+        uart_output: mcu.uart_string(),
         port_b_history,
         pin_b_history,
     })
@@ -1004,14 +1203,14 @@ pub fn simulate_ac(
         };
 
         for elem in &circuit.elems {
-            match *elem {
-                CompiledElem::Resistor { n1, n2, r } => {
+            match elem {
+                &CompiledElem::Resistor { n1, n2, r } => {
                     stamp_y(&mut a, n1, n2, C64(1.0 / r, 0.0));
                 }
-                CompiledElem::Capacitor { n1, n2, c } => {
+                &CompiledElem::Capacitor { n1, n2, c } => {
                     stamp_y(&mut a, n1, n2, C64(0.0, omega * c));
                 }
-                CompiledElem::Inductor { n1, n2, l, branch } => {
+                &CompiledElem::Inductor { n1, n2, l, branch } => {
                     if n1 > 0 {
                         a[n1 - 1][branch] = a[n1 - 1][branch].add(C64(1.0, 0.0));
                         a[branch][n1 - 1] = a[branch][n1 - 1].add(C64(1.0, 0.0));
@@ -1023,16 +1222,17 @@ pub fn simulate_ac(
                     a[branch][branch] = a[branch][branch].sub(C64(0.0, omega * l));
                 }
                 CompiledElem::Diode {
-                    n1,
-                    n2,
-                    is,
-                    n_ideality,
+                    n1: &n1,
+                    n2: &n2,
+                    is: &is,
+                    n_ideality: &n_ideality,
+                    ..
                 } => {
                     let vd = node_v(&dc_x, n1) - node_v(&dc_x, n2);
                     let (_, gd) = junction_iv(vd, is, n_ideality * VT);
                     stamp_y(&mut a, n1, n2, C64(gd, 0.0));
                 }
-                CompiledElem::VoltageDc {
+                &CompiledElem::VoltageDc {
                     n1,
                     n2,
                     v,
@@ -1054,14 +1254,14 @@ pub fn simulate_ac(
                     }
                     b[branch] = b[branch].add(C64(stim, 0.0));
                 }
-                CompiledElem::VoltagePulse {
+                &CompiledElem::VoltagePulse {
                     n1,
                     n2,
                     v_hi,
                     ac_mag,
                     branch,
                 }
-                | CompiledElem::VoltageSine {
+                | &CompiledElem::VoltageSine {
                     n1,
                     n2,
                     amp: v_hi,
@@ -1084,7 +1284,7 @@ pub fn simulate_ac(
                     }
                     b[branch] = b[branch].add(C64(stim, 0.0));
                 }
-                CompiledElem::CurrentDc { n1, n2, i } => {
+                &CompiledElem::CurrentDc { n1, n2, i } => {
                     if !circuit.has_explicit_ac {
                         if n1 > 0 {
                             b[n1 - 1] = b[n1 - 1].sub(C64(i, 0.0));
@@ -1265,5 +1465,74 @@ mod tests {
         assert_eq!(res.uart_output, "OK\n");
         let max_rc = res.traces["RC_NODE"].iter().cloned().fold(0.0f64, f64::max);
         assert!(max_rc > 2.5, "Expected MCU PB0 to charge RC_NODE > 2.5V, got {max_rc:.3}V");
+    }
+
+    #[test]
+    fn multi_mcu_all_six_architectures_uart_and_gpio() {
+        use crate::mcu_multi::{McuArch, MultiMcu};
+        let expectations = [
+            (McuArch::Avr8, "OK\n"),
+            (McuArch::Arduino, "ARDUINO\n"),
+            (McuArch::ArmCortexM, "ARM\n"),
+            (McuArch::Pic14, "PIC\n"),
+            (McuArch::Esp32Rv32, "ESP\n"),
+            (McuArch::EspIdf, "ESP-IDF\n"),
+        ];
+        for (arch, expected_uart) in expectations {
+            let mut mcu = MultiMcu::from_arch_and_input(arch, None, 1_000_000.0)
+                .unwrap_or_else(|e| panic!("{arch:?} failed to load: {e}"));
+            let res = mcu.run_standalone(120, 1);
+            assert!(
+                res.uart_output.contains(expected_uart),
+                "{arch:?} UART '{}' missing '{expected_uart}'",
+                res.uart_output
+            );
+            let hi = res.traces.iter().any(|t| t.pb0_voltage > 2.5);
+            let lo = res.traces.iter().any(|t| t.pb0_voltage < 0.5);
+            assert!(hi && lo, "{arch:?} did not toggle GPIO0");
+        }
+    }
+
+    #[test]
+    fn mosfet_nmos_switch_and_spice_subckt_import() {
+        let proj = Project::demo_mosfet_switch();
+        let dc = simulate_dc(&proj).expect("NMOS DC solve");
+        // With VG=3.3V > Vth=1.5V, NMOS conducts and pulls VDRAIN well below 5V
+        let vdrain = dc.node_voltages["VDRAIN"];
+        assert!(vdrain < 1.5, "Expected NMOS pull-down < 1.5V, got {vdrain}");
+
+        // SPICE .subckt flattening test
+        let netlist = r#"
+* Voltage divider inside a .subckt
+.SUBCKT VDIV IN OUT
+R1 IN OUT 1k
+R2 OUT 0 1k
+.ENDS VDIV
+V1 VIN 0 DC 10
+X1 VIN VMID VDIV
+"#;
+        let imp = crate::spice_parser::parse_spice_netlist(netlist).expect("SPICE import");
+        assert_eq!(imp.subckts, vec!["VDIV".to_string()]);
+        let dc2 = simulate_dc(&imp.project).expect("Subckt DC solve");
+        assert!((dc2.node_voltages["VMID"] - 5.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn live_mixed_signal_session_led_current_and_button() {
+        use crate::mcu_multi::{McuArch, MultiMcu};
+        let proj = Project::demo_mcu_3d_live();
+        let mut session = MixedSignalSession::new(&proj, 10e-6).expect("live session");
+        let mut mcu = MultiMcu::from_arch_and_input(McuArch::ArmCortexM, None, 1_000_000.0).unwrap();
+        let mut max_led_ma = 0.0f64;
+        for _ in 0..40 {
+            let _ = session.step_multi(&mut mcu).expect("step");
+            if let Some(&i_a) = session.led_currents().get("LED1") {
+                max_led_ma = max_led_ma.max(i_a * 1000.0);
+            }
+        }
+        assert!(mcu.uart_string().contains("ARM\n"));
+        assert!(max_led_ma > 1.0, "Expected live LED1 current > 1mA, got {max_led_ma}");
+        session.set_button_pressed("SW1", true);
+        let _ = session.step_multi(&mut mcu).expect("step after button");
     }
 }

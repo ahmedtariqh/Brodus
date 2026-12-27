@@ -8,10 +8,12 @@ use brodus_pcb::{
     FilledZone, RatsnestAirwire,
 };
 use brodus_sim::mcu::{McuCore, McuSimResult};
+use brodus_sim::mcu_multi::{McuArch, MultiMcu};
 use brodus_sim::{
-    simulate_ac, simulate_dc, simulate_mixed_signal, simulate_transient, AcResult, DcResult,
-    MixedSignalResult, TransientResult,
+    simulate_ac, simulate_dc, simulate_mixed_signal, simulate_mixed_signal_multi,
+    simulate_transient, AcResult, DcResult, MixedSignalResult, MixedSignalSession, TransientResult,
 };
+use std::collections::VecDeque;
 use eframe::egui;
 use egui::{Align2, Color32, FontId, Key, PointerButton, Pos2, Rect, Sense, Shape, Stroke, Vec2};
 use std::collections::{BTreeMap, HashMap};
@@ -213,6 +215,179 @@ fn delete_component_with_wires(project: &mut Project, id: &str) {
         .retain(|w| !w.from.starts_with(&prefix) && !w.to.starts_with(&prefix));
 }
 
+
+/// Maps a node voltage in `[0, vdd]` to a live 3D heat-map color:
+/// 0V cool blue -> mid-rail teal/yellow -> Vdd bright orange-red.
+fn voltage_to_color(v: f64, vdd: f64) -> Color32 {
+    let t = (v / vdd.max(1e-3)).clamp(0.0, 1.0);
+    if t <= 0.5 {
+        let u = (t * 2.0) as f32;
+        let r = (40.0 + (235.0 - 40.0) * u) as u8;
+        let g = (130.0 + (225.0 - 130.0) * u) as u8;
+        let b = (255.0 + (70.0 - 255.0) * u) as u8;
+        Color32::from_rgb(r, g, b)
+    } else {
+        let u = ((t - 0.5) * 2.0) as f32;
+        let r = (235.0 + (255.0 - 235.0) * u) as u8;
+        let g = (225.0 + (72.0 - 225.0) * u) as u8;
+        let b = (70.0 + (48.0 - 70.0) * u) as u8;
+        Color32::from_rgb(r, g, b)
+    }
+}
+
+/// Hit-tests a 2D pointer position against projected 3D push-button caps, returning the closest match.
+fn hit_test_3d_button(pointer: Pos2, buttons: &[(String, Pos2, f32)]) -> Option<String> {
+    buttons
+        .iter()
+        .filter(|(_, c, r)| pointer.distance(*c) <= *r)
+        .min_by(|a, b| {
+            pointer
+                .distance(a.1)
+                .partial_cmp(&pointer.distance(b.1))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|(id, _, _)| id.clone())
+}
+
+#[derive(Clone, Debug)]
+struct ProbeSample {
+    t_s: f64,
+    values: BTreeMap<String, f64>,
+}
+
+struct LiveSimEngine {
+    playing: bool,
+    speed_multiplier: f32,
+    arch: McuArch,
+    session: Option<MixedSignalSession>,
+    mcu: Option<MultiMcu>,
+    sim_time_s: f64,
+    step_s: f64,
+    max_microsteps_per_frame: usize,
+    max_wall_budget_ms: f64,
+    anim_phase: f32,
+    node_voltages: BTreeMap<String, f64>,
+    led_currents_a: BTreeMap<String, f64>,
+    button_states: BTreeMap<String, bool>,
+    scope_ring: VecDeque<ProbeSample>,
+    uart_log: String,
+    last_error: Option<String>,
+    hit_buttons: Vec<(String, Pos2, f32)>,
+}
+
+impl Default for LiveSimEngine {
+    fn default() -> Self {
+        Self {
+            playing: true,
+            speed_multiplier: 1.0,
+            arch: McuArch::Avr8,
+            session: None,
+            mcu: None,
+            sim_time_s: 0.0,
+            step_s: 10e-6,
+            max_microsteps_per_frame: 24,
+            max_wall_budget_ms: 6.0,
+            anim_phase: 0.0,
+            node_voltages: BTreeMap::new(),
+            led_currents_a: BTreeMap::new(),
+            button_states: BTreeMap::new(),
+            scope_ring: VecDeque::with_capacity(240),
+            uart_log: String::new(),
+            last_error: None,
+            hit_buttons: Vec::new(),
+        }
+    }
+}
+
+impl LiveSimEngine {
+    fn reset(&mut self, project: &Project, program_text: &str) {
+        self.sim_time_s = 0.0;
+        self.scope_ring.clear();
+        self.uart_log.clear();
+        self.node_voltages.clear();
+        self.led_currents_a.clear();
+        self.last_error = None;
+
+        match MultiMcu::from_arch_and_input(self.arch, Some(program_text), 1_000_000.0) {
+            Ok(mcu) => self.mcu = Some(mcu),
+            Err(e) => {
+                self.last_error = Some(e);
+                self.mcu = MultiMcu::from_arch_and_input(self.arch, None, 1_000_000.0).ok();
+            }
+        }
+        match MixedSignalSession::new(project, self.step_s) {
+            Ok(sess) => self.session = Some(sess),
+            Err(e) => {
+                self.session = None;
+                self.last_error = Some(e.to_string());
+            }
+        }
+    }
+
+    fn toggle_button(&mut self, comp_id: &str) {
+        let entry = self.button_states.entry(comp_id.to_string()).or_insert(false);
+        *entry = !*entry;
+        let pressed = *entry;
+        if let Some(sess) = &mut self.session {
+            sess.set_button_pressed(comp_id, pressed);
+        }
+        if let Some(mcu) = &mut self.mcu {
+            mcu.set_external_pin(1, pressed);
+        }
+    }
+
+    fn step_once(&mut self) {
+        let (Some(sess), Some(mcu)) = (&mut self.session, &mut self.mcu) else {
+            return;
+        };
+        for (bid, &pressed) in &self.button_states {
+            sess.set_button_pressed(bid, pressed);
+            mcu.set_external_pin(1, pressed);
+        }
+        match sess.step_multi(mcu) {
+            Ok(voltages) => {
+                self.sim_time_s = sess.t_s;
+                self.led_currents_a = sess.led_currents();
+                self.node_voltages = voltages.clone();
+                self.scope_ring.push_back(ProbeSample {
+                    t_s: sess.t_s,
+                    values: voltages,
+                });
+                if self.scope_ring.len() > 240 {
+                    self.scope_ring.pop_front();
+                }
+                let raw_uart = mcu.uart_string();
+                self.uart_log = if raw_uart.len() > 1024 {
+                    raw_uart[raw_uart.len() - 1024..].to_string()
+                } else {
+                    raw_uart
+                };
+            }
+            Err(e) => {
+                self.last_error = Some(e.to_string());
+                self.playing = false;
+            }
+        }
+    }
+
+    fn tick_frame(&mut self, dt_s: f32, ctx: &egui::Context) {
+        if !self.playing {
+            return;
+        }
+        let start = std::time::Instant::now();
+        self.anim_phase = (self.anim_phase + dt_s * 0.65 * self.speed_multiplier.sqrt()).fract();
+        let target_steps = ((self.speed_multiplier * 4.0).round() as usize)
+            .clamp(1, self.max_microsteps_per_frame);
+        for _ in 0..target_steps {
+            if start.elapsed().as_secs_f64() * 1000.0 >= self.max_wall_budget_ms {
+                break;
+            }
+            self.step_once();
+        }
+        ctx.request_repaint();
+    }
+}
+
 struct BrodusApp {
     tab: Tab,
     tool: EditorTool,
@@ -242,14 +417,15 @@ struct BrodusApp {
     export_tab: usize,
     cached_export: (usize, u64, String),
     json_import_status: String,
+    live_sim: LiveSimEngine,
 }
 
 impl Default for BrodusApp {
     fn default() -> Self {
-        let proj = Project::demo_rc_filter();
+        let proj = Project::demo_mcu_3d_live();
         let cam3d = OrbitCamera3D::for_board(proj.width, proj.height);
         let mut app = Self {
-            tab: Tab::Schematic,
+            tab: Tab::Pcb3D,
             tool: EditorTool::Select,
             project: proj,
             history: HistoryStack::default(),
@@ -280,6 +456,7 @@ impl Default for BrodusApp {
             export_tab: 0,
             cached_export: (99, 0, String::new()),
             json_import_status: String::new(),
+            live_sim: LiveSimEngine::default(),
         };
         app.on_project_changed(true);
         app
@@ -308,6 +485,7 @@ impl BrodusApp {
             .iter()
             .map(|z| generate_zone_fill(&self.project, z, 1.0))
             .collect();
+        self.live_sim.reset(&self.project, &self.hex_editor);
         if run_sim {
             self.run_simulations();
         }
@@ -727,13 +905,66 @@ impl BrodusApp {
     }
 
     fn draw_pcb_3d(&mut self, ui: &mut egui::Ui) {
+        // Live 3D Simulation Transport & Multi-MCU Architecture Bar
+        ui.horizontal_wrapped(|ui| {
+            let play_label = if self.live_sim.playing { "⏸ Pause 3D" } else { "▶ Play Live 3D" };
+            if ui.button(play_label).clicked() {
+                self.live_sim.playing = !self.live_sim.playing;
+            }
+            if ui.button("⏭ Step").clicked() {
+                self.live_sim.playing = false;
+                self.live_sim.step_once();
+            }
+            if ui.button("↺ Reset").clicked() {
+                self.live_sim.reset(&self.project, &self.hex_editor);
+            }
+            ui.add(
+                egui::Slider::new(&mut self.live_sim.speed_multiplier, 0.1..=10.0)
+                    .logarithmic(true)
+                    .text("Speed"),
+            );
+            ui.separator();
+            let prev_arch = self.live_sim.arch;
+            egui::ComboBox::from_id_salt("live_3d_arch")
+                .selected_text(self.live_sim.arch.display_name())
+                .show_ui(ui, |ui| {
+                    for &a in McuArch::all() {
+                        ui.selectable_value(&mut self.live_sim.arch, a, a.display_name());
+                    }
+                });
+            if self.live_sim.arch != prev_arch {
+                self.hex_editor = self.live_sim.arch.default_program().to_string();
+                self.live_sim.reset(&self.project, &self.hex_editor);
+            }
+            ui.separator();
+            let ticks = self.live_sim.mcu.as_ref().map(|m| m.ticks()).unwrap_or(0);
+            ui.monospace(format!(
+                "t={:.2}ms | ticks={} | Vdd={:.1}V",
+                self.live_sim.sim_time_s * 1e3,
+                ticks,
+                self.live_sim.arch.vdd()
+            ));
+        });
+
         let avail = ui.available_size();
-        let (response, raw_painter) = ui.allocate_painter(avail, Sense::click_and_drag());
+        let canvas_h = (avail.y - 86.0).max(220.0);
+        let (response, raw_painter) =
+            ui.allocate_painter(Vec2::new(avail.x, canvas_h), Sense::click_and_drag());
         let rect = response.rect;
         let painter = raw_painter.with_clip_rect(rect);
-        painter.rect_filled(rect, 0.0, Color32::from_rgb(14, 17, 23));
+        painter.rect_filled(rect, 0.0, Color32::from_rgb(12, 16, 22));
 
-        if response.dragged_by(PointerButton::Primary) {
+        // Interactive 3D Push-Button click precedence before orbit drag
+        let mut clicked_button = false;
+        if response.clicked() {
+            if let Some(ptr) = response.interact_pointer_pos() {
+                if let Some(btn_id) = hit_test_3d_button(ptr, &self.live_sim.hit_buttons) {
+                    self.live_sim.toggle_button(&btn_id);
+                    clicked_button = true;
+                }
+            }
+        }
+        if !clicked_button && response.dragged_by(PointerButton::Primary) {
             let d = response.drag_delta();
             self.cam3d.yaw += d.x as f64 * 0.01;
             self.cam3d.pitch = (self.cam3d.pitch + d.y as f64 * 0.01).clamp(-1.45, 1.45);
@@ -741,7 +972,8 @@ impl BrodusApp {
         if response.hovered() {
             let scroll = ui.input(|i| i.raw_scroll_delta.y);
             if scroll.abs() > 0.1 {
-                self.cam3d.distance = (self.cam3d.distance * (1.0 - scroll as f64 * 0.0015)).clamp(25.0, 400.0);
+                self.cam3d.distance =
+                    (self.cam3d.distance * (1.0 - scroll as f64 * 0.0015)).clamp(25.0, 400.0);
             }
         }
         if response.double_clicked() {
@@ -749,11 +981,29 @@ impl BrodusApp {
         }
 
         let center = rect.center();
+        let vdd = self.live_sim.arch.vdd();
         let mut prims: Vec<Prim3D> = Vec::new();
-        let push_box = |prims: &mut Vec<Prim3D>, cam: &OrbitCamera3D, x0: f64, y0: f64, z0: f64, x1: f64, y1: f64, z1: f64, top_col: Color32, side_col: Color32| {
+        self.live_sim.hit_buttons.clear();
+
+        let push_box = |prims: &mut Vec<Prim3D>,
+                        cam: &OrbitCamera3D,
+                        x0: f64,
+                        y0: f64,
+                        z0: f64,
+                        x1: f64,
+                        y1: f64,
+                        z1: f64,
+                        top_col: Color32,
+                        side_col: Color32| {
             let corners = [
-                Vec3::new(x0, y0, z0), Vec3::new(x1, y0, z0), Vec3::new(x1, y1, z0), Vec3::new(x0, y1, z0),
-                Vec3::new(x0, y0, z1), Vec3::new(x1, y0, z1), Vec3::new(x1, y1, z1), Vec3::new(x0, y1, z1),
+                Vec3::new(x0, y0, z0),
+                Vec3::new(x1, y0, z0),
+                Vec3::new(x1, y1, z0),
+                Vec3::new(x0, y1, z0),
+                Vec3::new(x0, y0, z1),
+                Vec3::new(x1, y0, z1),
+                Vec3::new(x1, y1, z1),
+                Vec3::new(x0, y1, z1),
             ];
             let faces = [
                 ([4, 5, 6, 7], top_col),
@@ -796,17 +1046,22 @@ impl BrodusApp {
             self.project.width,
             self.project.height,
             1.6,
-            Color32::from_rgb(24, 68, 44),
-            Color32::from_rgb(135, 122, 72),
+            Color32::from_rgb(20, 62, 40),
+            Color32::from_rgb(130, 118, 68),
         );
 
-        // 3D Copper Traces
+        // Live 3D Copper Traces with Voltage Heat-Map & Animated Current-Flow Pulses
         for tr in &self.project.traces {
-            let z = if tr.layer == "F.Cu" { 1.65 } else { -0.05 };
-            let col = if tr.layer == "F.Cu" {
-                Color32::from_rgb(235, 110, 90)
+            let z = if tr.layer == "F.Cu" { 1.66 } else { -0.05 };
+            let v_net = self.live_sim.node_voltages.get(&tr.net).copied().unwrap_or(0.0);
+            let col = if self.live_sim.node_voltages.is_empty() {
+                if tr.layer == "F.Cu" {
+                    Color32::from_rgb(235, 110, 90)
+                } else {
+                    Color32::from_rgb(80, 155, 255)
+                }
             } else {
-                Color32::from_rgb(80, 155, 255)
+                voltage_to_color(v_net, vdd)
             };
             for w in tr.points.windows(2) {
                 if let (Some(a), Some(b)) = (
@@ -816,14 +1071,31 @@ impl BrodusApp {
                     prims.push(Prim3D::Line {
                         a: a.screen,
                         b: b.screen,
-                        stroke: Stroke::new(2.2_f32, col),
+                        stroke: Stroke::new(2.6_f32, col),
                         depth: (a.depth + b.depth) * 0.5 - 0.1,
                     });
+                    // Animated current-flow pulse dots along energized traces
+                    if v_net.abs() > 0.25 {
+                        for k in 0..2 {
+                            let u = ((self.live_sim.anim_phase + k as f32 * 0.5).fract()) as f64;
+                            let px = w[0].x + (w[1].x - w[0].x) * u;
+                            let py = w[0].y + (w[1].y - w[0].y) * u;
+                            if let Some(pp) = self.cam3d.project(center, Vec3::new(px, py, z + 0.06)) {
+                                prims.push(Prim3D::Disc {
+                                    c: pp.screen,
+                                    r: 3.0_f32,
+                                    fill: Color32::from_rgba_unmultiplied(255, 250, 195, 220),
+                                    depth: pp.depth - 0.16,
+                                });
+                            }
+                        }
+                    }
                 }
             }
         }
 
-        // 3D Pads & Extruded Component Bodies
+        // 3D Pads, Extruded Component Bodies, Live Glowing LEDs, MCU Pin Indicators & Clickable Push-Buttons
+        let mut probe_labels: Vec<(Pos2, String, Color32)> = Vec::new();
         for c in &self.project.components {
             if c.dnp || !c.kind.is_physical() {
                 continue;
@@ -839,13 +1111,71 @@ impl BrodusApp {
                     });
                 }
             }
+
+            let pressed = self.live_sim.button_states.get(&c.id).copied().unwrap_or(false);
+            let led_ma = self.live_sim.led_currents_a.get(&c.id).copied().unwrap_or(0.0) * 1000.0;
+            let led_bright = (led_ma / 15.0).clamp(0.0, 1.0) as f32;
+
             let (hw, hh, h_mm, top_col, side_col) = match c.kind {
-                ComponentKind::Mcu => (4.5, 5.2, 4.2, Color32::from_rgb(42, 46, 54), Color32::from_rgb(28, 32, 38)),
-                ComponentKind::OpAmp => (3.2, 2.5, 3.2, Color32::from_rgb(48, 52, 62), Color32::from_rgb(32, 36, 44)),
-                ComponentKind::Capacitor => (2.0, 2.0, 4.5, Color32::from_rgb(60, 120, 195), Color32::from_rgb(40, 88, 150)),
-                ComponentKind::Diode => (2.5, 1.3, 2.4, Color32::from_rgb(195, 75, 55), Color32::from_rgb(140, 50, 38)),
-                _ => (3.0, 1.4, 2.2, Color32::from_rgb(198, 168, 118), Color32::from_rgb(155, 128, 86)),
+                ComponentKind::Mcu => (
+                    4.5,
+                    5.2,
+                    4.2,
+                    Color32::from_rgb(40, 44, 52),
+                    Color32::from_rgb(26, 30, 36),
+                ),
+                ComponentKind::Led => {
+                    let r = (120.0 + 135.0 * led_bright) as u8;
+                    let g = (30.0 + 90.0 * led_bright) as u8;
+                    let b = (30.0 + 30.0 * led_bright) as u8;
+                    (2.2, 2.2, 3.6, Color32::from_rgb(r, g, b), Color32::from_rgb(95, 28, 28))
+                }
+                ComponentKind::PushButton => {
+                    let h = if pressed { 2.4 } else { 3.3 };
+                    let cap = if pressed {
+                        Color32::from_rgb(75, 225, 145)
+                    } else {
+                        Color32::from_rgb(220, 85, 75)
+                    };
+                    (3.0, 3.0, h, cap, Color32::from_rgb(70, 76, 86))
+                }
+                ComponentKind::OpAmp => (
+                    3.2,
+                    2.5,
+                    3.2,
+                    Color32::from_rgb(48, 52, 62),
+                    Color32::from_rgb(32, 36, 44),
+                ),
+                ComponentKind::Capacitor => (
+                    2.0,
+                    2.0,
+                    4.5,
+                    Color32::from_rgb(60, 120, 195),
+                    Color32::from_rgb(40, 88, 150),
+                ),
+                ComponentKind::MosfetN | ComponentKind::MosfetP | ComponentKind::BjtNpn => (
+                    2.6,
+                    2.2,
+                    3.8,
+                    Color32::from_rgb(56, 60, 70),
+                    Color32::from_rgb(36, 40, 48),
+                ),
+                ComponentKind::Diode => (
+                    2.5,
+                    1.3,
+                    2.4,
+                    Color32::from_rgb(195, 75, 55),
+                    Color32::from_rgb(140, 50, 38),
+                ),
+                _ => (
+                    3.0,
+                    1.4,
+                    2.2,
+                    Color32::from_rgb(198, 168, 118),
+                    Color32::from_rgb(155, 128, 86),
+                ),
             };
+
             push_box(
                 &mut prims,
                 &self.cam3d,
@@ -858,6 +1188,89 @@ impl BrodusApp {
                 top_col,
                 side_col,
             );
+
+            // Live 3D LED Radial Glow Halo
+            if c.kind == ComponentKind::Led {
+                if let Some(p) = self.cam3d.project(center, Vec3::new(c.bx, c.by, 1.65 + h_mm + 0.2)) {
+                    if led_bright > 0.05 {
+                        let base_r = ((2.4 * self.cam3d.fov_scale) / p.depth).clamp(4.0, 20.0) as f32;
+                        for (scale, alpha) in [(1.2 + led_bright * 1.1, 130u8), (1.7 + led_bright * 1.9, 65u8), (2.2 + led_bright * 2.8, 28u8)] {
+                            prims.push(Prim3D::Disc {
+                                c: p.screen,
+                                r: base_r * scale,
+                                fill: Color32::from_rgba_unmultiplied(
+                                    255,
+                                    (90.0 + 110.0 * led_bright) as u8,
+                                    60,
+                                    (alpha as f32 * led_bright) as u8,
+                                ),
+                                depth: p.depth - 0.4,
+                            });
+                        }
+                    }
+                    probe_labels.push((
+                        p.screen + Vec2::new(0.0, -18.0),
+                        format!("{}: {:.1}mA", c.id, led_ma),
+                        Color32::from_rgb(255, 190, 120),
+                    ));
+                }
+            }
+
+            // Live 3D MCU Package Pin State Dots (GPIO 0..7)
+            if c.kind == ComponentKind::Mcu {
+                let (dir, out, inp) = self
+                    .live_sim
+                    .mcu
+                    .as_ref()
+                    .map(|m| (m.gpio_dir(), m.gpio_out(), m.gpio_in()))
+                    .unwrap_or((0, 0, 0));
+                for bit in 0..8u8 {
+                    let left = bit < 4;
+                    let idx_side = if left { bit as f64 } else { (7 - bit) as f64 };
+                    let px = if left { c.bx - hw - 0.5 } else { c.bx + hw + 0.5 };
+                    let py = c.by + (idx_side - 1.5) * 2.4;
+                    let mask = 1u8 << bit;
+                    let pin_col = if (dir & mask) != 0 {
+                        if (out & mask) != 0 {
+                            Color32::from_rgb(70, 255, 115) // Output HIGH
+                        } else {
+                            Color32::from_rgb(55, 95, 165) // Output LOW
+                        }
+                    } else if (inp & mask) != 0 {
+                        Color32::from_rgb(90, 225, 245) // Input HIGH
+                    } else {
+                        Color32::from_rgb(165, 170, 180) // Hi-Z
+                    };
+                    if let Some(pp) = self.cam3d.project(center, Vec3::new(px, py, 1.85)) {
+                        prims.push(Prim3D::Disc {
+                            c: pp.screen,
+                            r: 4.0_f32,
+                            fill: pin_col,
+                            depth: pp.depth - 0.25,
+                        });
+                    }
+                }
+                if let Some(p) = self.cam3d.project(center, Vec3::new(c.bx, c.by, 1.65 + h_mm + 1.8)) {
+                    probe_labels.push((
+                        p.screen + Vec2::new(0.0, -14.0),
+                        format!("{} ({})", c.id, self.live_sim.arch.display_name().split(' ').next().unwrap_or("MCU")),
+                        Color32::from_rgb(140, 225, 255),
+                    ));
+                }
+            }
+
+            // Register clickable 3D Push-Button hit-circle
+            if c.kind == ComponentKind::PushButton {
+                if let Some(p) = self.cam3d.project(center, Vec3::new(c.bx, c.by, 1.65 + h_mm)) {
+                    let hit_r = ((3.4 * self.cam3d.fov_scale) / p.depth).clamp(14.0, 32.0) as f32;
+                    self.live_sim.hit_buttons.push((c.id.clone(), p.screen, hit_r));
+                    probe_labels.push((
+                        p.screen + Vec2::new(0.0, -16.0),
+                        format!("{} [{}]", c.id, if pressed { "PRESSED" } else { "CLICK" }),
+                        if pressed { Color32::LIGHT_GREEN } else { Color32::from_rgb(245, 200, 110) },
+                    ));
+                }
+            }
         }
 
         // Painter's algorithm: farthest depth first
@@ -876,13 +1289,75 @@ impl BrodusApp {
             }
         }
 
+        // Floating 3D Probe Badges
+        for (pos, label, col) in probe_labels {
+            let badge_rect = Rect::from_center_size(pos, Vec2::new((label.len() as f32 * 6.8).max(60.0), 16.0));
+            painter.rect_filled(badge_rect, 3.0, Color32::from_rgba_unmultiplied(15, 20, 28, 210));
+            painter.text(pos, Align2::CENTER_CENTER, label, FontId::monospace(10.5), col);
+        }
+
         painter.text(
-            rect.left_top() + Vec2::new(12.0, 12.0),
+            rect.left_top() + Vec2::new(10.0, 8.0),
             Align2::LEFT_TOP,
-            "3D PCB Viewer — Drag to orbit, Scroll to zoom, Double-click to reset",
-            FontId::monospace(12.0),
-            Color32::from_rgb(190, 205, 225),
+            "Live 3D PCB Sim — Drag to orbit | Scroll to zoom | Click 3D buttons | Double-click reset",
+            FontId::monospace(11.5),
+            Color32::from_rgb(190, 210, 230),
         );
+
+        // Live Footer Strip: Mini-Oscilloscope + Live UART Console
+        ui.separator();
+        ui.horizontal(|ui| {
+            // Mini live oscilloscope
+            let (scope_resp, scope_painter) =
+                ui.allocate_painter(Vec2::new(260.0, 68.0), Sense::hover());
+            let sr = scope_resp.rect;
+            scope_painter.rect_filled(sr, 3.0, Color32::from_rgb(10, 14, 18));
+            scope_painter.rect_stroke(sr, 3.0, Stroke::new(1.0_f32, Color32::from_rgb(55, 68, 84)));
+            if self.live_sim.scope_ring.len() >= 2 {
+                let n = self.live_sim.scope_ring.len();
+                let mut pts = Vec::with_capacity(n);
+                let probe_net = if self.live_sim.node_voltages.contains_key("PB0_OUT") {
+                    "PB0_OUT"
+                } else {
+                    self.live_sim.node_voltages.keys().find(|k| *k != "GND").map(String::as_str).unwrap_or("GND")
+                };
+                for (i, sample) in self.live_sim.scope_ring.iter().enumerate() {
+                    let v = sample.values.get(probe_net).copied().unwrap_or(0.0);
+                    let x = sr.left() + 4.0 + (i as f32 / (n - 1) as f32) * (sr.width() - 8.0);
+                    let y = sr.bottom() - 6.0 - ((v / vdd.max(1.0)).clamp(0.0, 1.0) as f32) * (sr.height() - 16.0);
+                    pts.push(Pos2::new(x, y));
+                }
+                for w in pts.windows(2) {
+                    scope_painter.line_segment([w[0], w[1]], Stroke::new(1.6_f32, Color32::from_rgb(80, 240, 150)));
+                }
+                scope_painter.text(
+                    sr.left_top() + Vec2::new(6.0, 4.0),
+                    Align2::LEFT_TOP,
+                    format!("LIVE {probe_net}: {:.2}V", self.live_sim.node_voltages.get(probe_net).copied().unwrap_or(0.0)),
+                    FontId::monospace(10.0),
+                    Color32::from_rgb(160, 245, 190),
+                );
+            }
+            ui.separator();
+            ui.vertical(|ui| {
+                ui.strong("Live MCU UART Output");
+                let tail: String = self
+                    .live_sim
+                    .uart_log
+                    .lines()
+                    .rev()
+                    .take(3)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                ui.monospace(if tail.is_empty() { "(waiting for UART...)" } else { &tail });
+                if let Some(err) = &self.live_sim.last_error {
+                    ui.colored_label(Color32::LIGHT_RED, err);
+                }
+            });
+        });
     }
 
     fn draw_simulation(&mut self, ui: &mut egui::Ui) {
@@ -1068,6 +1543,10 @@ impl BrodusApp {
 impl eframe::App for BrodusApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_shortcuts(ctx);
+        if self.tab == Tab::Pcb3D {
+            let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.1);
+            self.live_sim.tick_frame(dt, ctx);
+        }
 
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -1079,6 +1558,14 @@ impl eframe::App for BrodusApp {
                 ui.selectable_value(&mut self.tab, Tab::Simulation, "Simulation & MCU");
                 ui.selectable_value(&mut self.tab, Tab::Manufacturing, "Manufacturing");
                 ui.separator();
+                if ui.button("Live 3D MCU").clicked() {
+                    self.load_demo(Project::demo_mcu_3d_live());
+                    self.tab = Tab::Pcb3D;
+                    self.live_sim.playing = true;
+                }
+                if ui.button("MOSFET").clicked() {
+                    self.load_demo(Project::demo_mosfet_switch());
+                }
                 if ui.button("RC Filter").clicked() {
                     self.load_demo(Project::demo_rc_filter());
                 }
@@ -1283,5 +1770,37 @@ mod tests {
             hist.push(proj.clone());
         }
         assert!(hist.undo.len() <= HistoryStack::MAX_LEN);
+    }
+
+    #[test]
+    fn live_3d_voltage_heatmap_and_button_hit_test() {
+        let lo = voltage_to_color(0.0, 5.0);
+        let hi = voltage_to_color(5.0, 5.0);
+        assert!(lo.b() > lo.r(), "0V should be cool blue");
+        assert!(hi.r() > hi.b(), "5V should be warm orange-red");
+
+        let btns = vec![
+            ("SW1".to_string(), Pos2::new(100.0, 100.0), 18.0_f32),
+            ("SW2".to_string(), Pos2::new(112.0, 100.0), 18.0_f32),
+        ];
+        assert!(hit_test_3d_button(Pos2::new(200.0, 200.0), &btns).is_none());
+        assert_eq!(hit_test_3d_button(Pos2::new(102.0, 100.0), &btns).as_deref(), Some("SW1"));
+        assert_eq!(hit_test_3d_button(Pos2::new(111.0, 100.0), &btns).as_deref(), Some("SW2"));
+    }
+
+    #[test]
+    fn live_sim_engine_steps_across_architectures_and_toggles_button() {
+        let proj = Project::demo_mcu_3d_live();
+        let mut eng = LiveSimEngine::default();
+        eng.arch = McuArch::Esp32Rv32;
+        eng.reset(&proj, McuArch::Esp32Rv32.default_program());
+        for _ in 0..30 {
+            eng.step_once();
+        }
+        assert!(eng.sim_time_s > 0.0);
+        assert!(eng.uart_log.contains("ESP\n"));
+        assert!(!eng.scope_ring.is_empty());
+        eng.toggle_button("SW1");
+        assert_eq!(eng.button_states.get("SW1"), Some(&true));
     }
 }

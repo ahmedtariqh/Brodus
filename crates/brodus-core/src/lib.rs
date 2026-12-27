@@ -42,6 +42,12 @@ pub enum ComponentKind {
     BjtNpn,
     #[serde(rename = "M")]
     MosfetN,
+    #[serde(rename = "MP")]
+    MosfetP,
+    #[serde(rename = "LED")]
+    Led,
+    #[serde(rename = "SW")]
+    PushButton,
     #[serde(rename = "U")]
     OpAmp,
     #[serde(rename = "MCU")]
@@ -73,6 +79,9 @@ impl ComponentKind {
             Self::Diode,
             Self::BjtNpn,
             Self::MosfetN,
+            Self::MosfetP,
+            Self::Led,
+            Self::PushButton,
             Self::OpAmp,
             Self::Mcu,
             Self::LogicGate,
@@ -94,6 +103,9 @@ impl ComponentKind {
             Self::Diode => "D",
             Self::BjtNpn => "Q",
             Self::MosfetN => "M",
+            Self::MosfetP => "MP",
+            Self::Led => "LED",
+            Self::PushButton => "SW",
             Self::OpAmp => "U",
             Self::Mcu => "MCU",
             Self::LogicGate => "G",
@@ -113,6 +125,9 @@ impl ComponentKind {
             Self::Diode => "1N4148",
             Self::BjtNpn => "2N2222",
             Self::MosfetN => "2N7000",
+            Self::MosfetP => "BS250",
+            Self::Led => "RED_LED",
+            Self::PushButton => "TACT_SW",
             Self::OpAmp => "TL072",
             Self::Mcu => "ATMEGA328P",
             Self::LogicGate => "AND",
@@ -126,7 +141,7 @@ impl ComponentKind {
     pub fn pin_count(&self) -> usize {
         match self {
             Self::Ground | Self::Junction => 1,
-            Self::BjtNpn | Self::MosfetN | Self::OpAmp | Self::LogicGate => 3,
+            Self::BjtNpn | Self::MosfetN | Self::MosfetP | Self::OpAmp | Self::LogicGate => 3,
             Self::Mcu => 8,
             _ => 2,
         }
@@ -152,8 +167,11 @@ impl ComponentKind {
             Self::Diode => "Silicon Diode",
             Self::BjtNpn => "NPN BJT",
             Self::MosfetN => "NMOS MOSFET",
+            Self::MosfetP => "PMOS MOSFET",
+            Self::Led => "Indicator LED",
+            Self::PushButton => "Push Button",
             Self::OpAmp => "Op-Amp",
-            Self::Mcu => "Virtual AVR MCU",
+            Self::Mcu => "Virtual Multi-MCU",
             Self::LogicGate => "Logic Gate",
             Self::DcVoltage => "DC Voltage Source",
             Self::PulseVoltage => "Pulse / PWM Source",
@@ -699,6 +717,28 @@ impl Project {
                         node(&c.id, 2)
                     ));
                 }
+                ComponentKind::Led => {
+                    out.push_str(&format!(
+                        "D{} {} {} LEDMOD\n",
+                        c.id,
+                        node(&c.id, 1),
+                        node(&c.id, 2)
+                    ));
+                }
+                ComponentKind::PushButton => {
+                    let r_sw = if c.parameters.get("pressed").map(|v| v == "1").unwrap_or(false) {
+                        "1"
+                    } else {
+                        "10Meg"
+                    };
+                    out.push_str(&format!(
+                        "R{} {} {} {}\n",
+                        c.id,
+                        node(&c.id, 1),
+                        node(&c.id, 2),
+                        r_sw
+                    ));
+                }
                 ComponentKind::BjtNpn => {
                     out.push_str(&format!(
                         "{} {} {} {} QNPN\n",
@@ -711,6 +751,16 @@ impl Project {
                 ComponentKind::MosfetN => {
                     out.push_str(&format!(
                         "{} {} {} {} {} NMOS\n",
+                        c.id,
+                        node(&c.id, 1),
+                        node(&c.id, 2),
+                        node(&c.id, 3),
+                        node(&c.id, 3)
+                    ));
+                }
+                ComponentKind::MosfetP => {
+                    out.push_str(&format!(
+                        "{} {} {} {} {} PMOS\n",
                         c.id,
                         node(&c.id, 1),
                         node(&c.id, 2),
@@ -1153,6 +1203,266 @@ impl Project {
                 Wire { from: "R1:2".into(), to: "C1:1".into(), net: Some("RC_NODE".into()) },
                 Wire { from: "MCU1:2".into(), to: "C1:1".into(), net: Some("RC_NODE".into()) },
                 Wire { from: "C1:2".into(), to: "G1:1".into(), net: Some("GND".into()) },
+            ],
+            traces: vec![],
+            vias: vec![],
+            zones: vec![],
+            rules: DesignRules::default(),
+        }
+    }
+    /// Demo 5: Live 3D Multi-MCU Board (MCU + LED + RC Filter + Tactile Push Button + Pre-routed PCB).
+    pub fn demo_mcu_3d_live() -> Self {
+        Self {
+            version: 2,
+            title: "Multi-MCU Live 3D Board".into(),
+            width: 80.0,
+            height: 50.0,
+            clearance: 0.25,
+            min_width: 0.25,
+            layers: default_layers_4(),
+            components: vec![
+                Component {
+                    id: "MCU1".into(),
+                    kind: ComponentKind::Mcu,
+                    value: "ATMEGA328P".into(),
+                    x: 110.0,
+                    y: 170.0,
+                    angle: 0.0,
+                    bx: 22.0,
+                    by: 25.0,
+                    board_angle: 0.0,
+                    sheet: "Main".into(),
+                    dnp: false,
+                    parameters: BTreeMap::from([("arch".into(), "avr8".into())]),
+                },
+                Component {
+                    id: "R1".into(),
+                    kind: ComponentKind::Resistor,
+                    value: "220".into(),
+                    x: 240.0,
+                    y: 120.0,
+                    angle: 0.0,
+                    bx: 42.0,
+                    by: 14.0,
+                    board_angle: 0.0,
+                    sheet: "Main".into(),
+                    dnp: false,
+                    parameters: BTreeMap::new(),
+                },
+                Component {
+                    id: "LED1".into(),
+                    kind: ComponentKind::Led,
+                    value: "RED_LED".into(),
+                    x: 340.0,
+                    y: 120.0,
+                    angle: 0.0,
+                    bx: 60.0,
+                    by: 14.0,
+                    board_angle: 0.0,
+                    sheet: "Main".into(),
+                    dnp: false,
+                    parameters: BTreeMap::from([("color".into(), "red".into()), ("vf".into(), "1.8".into())]),
+                },
+                Component {
+                    id: "R2".into(),
+                    kind: ComponentKind::Resistor,
+                    value: "1k".into(),
+                    x: 240.0,
+                    y: 210.0,
+                    angle: 0.0,
+                    bx: 42.0,
+                    by: 26.0,
+                    board_angle: 0.0,
+                    sheet: "Main".into(),
+                    dnp: false,
+                    parameters: BTreeMap::new(),
+                },
+                Component {
+                    id: "C1".into(),
+                    kind: ComponentKind::Capacitor,
+                    value: "100n".into(),
+                    x: 340.0,
+                    y: 230.0,
+                    angle: 90.0,
+                    bx: 60.0,
+                    by: 26.0,
+                    board_angle: 0.0,
+                    sheet: "Main".into(),
+                    dnp: false,
+                    parameters: BTreeMap::new(),
+                },
+                Component {
+                    id: "SW1".into(),
+                    kind: ComponentKind::PushButton,
+                    value: "BTN_PB1".into(),
+                    x: 240.0,
+                    y: 300.0,
+                    angle: 0.0,
+                    bx: 42.0,
+                    by: 38.0,
+                    board_angle: 0.0,
+                    sheet: "Main".into(),
+                    dnp: false,
+                    parameters: BTreeMap::from([("mcu_bit".into(), "1".into())]),
+                },
+                Component {
+                    id: "G1".into(),
+                    kind: ComponentKind::Ground,
+                    value: String::new(),
+                    x: 340.0,
+                    y: 320.0,
+                    angle: 0.0,
+                    bx: 10.0,
+                    by: 42.0,
+                    board_angle: 0.0,
+                    sheet: "Main".into(),
+                    dnp: false,
+                    parameters: BTreeMap::new(),
+                },
+            ],
+            wires: vec![
+                Wire { from: "MCU1:1".into(), to: "R1:1".into(), net: Some("PB0_OUT".into()) },
+                Wire { from: "MCU1:1".into(), to: "R2:1".into(), net: Some("PB0_OUT".into()) },
+                Wire { from: "R1:2".into(), to: "LED1:1".into(), net: Some("LED_ANODE".into()) },
+                Wire { from: "LED1:2".into(), to: "G1:1".into(), net: Some("GND".into()) },
+                Wire { from: "R2:2".into(), to: "C1:1".into(), net: Some("RC_NODE".into()) },
+                Wire { from: "C1:2".into(), to: "G1:1".into(), net: Some("GND".into()) },
+                Wire { from: "MCU1:2".into(), to: "SW1:1".into(), net: Some("PB1_BTN".into()) },
+                Wire { from: "SW1:2".into(), to: "G1:1".into(), net: Some("GND".into()) },
+            ],
+            traces: vec![
+                Trace {
+                    net: "PB0_OUT".into(),
+                    layer: "F.Cu".into(),
+                    width: 0.5,
+                    points: vec![Point::new(18.19, 21.19), Point::new(28.0, 14.0), Point::new(38.19, 14.0)],
+                },
+                Trace {
+                    net: "PB0_OUT".into(),
+                    layer: "F.Cu".into(),
+                    width: 0.45,
+                    points: vec![Point::new(28.0, 14.0), Point::new(32.0, 26.0), Point::new(38.19, 26.0)],
+                },
+                Trace {
+                    net: "LED_ANODE".into(),
+                    layer: "F.Cu".into(),
+                    width: 0.5,
+                    points: vec![Point::new(45.81, 14.0), Point::new(58.73, 14.0)],
+                },
+                Trace {
+                    net: "RC_NODE".into(),
+                    layer: "F.Cu".into(),
+                    width: 0.4,
+                    points: vec![Point::new(45.81, 26.0), Point::new(58.73, 26.0)],
+                },
+                Trace {
+                    net: "PB1_BTN".into(),
+                    layer: "F.Cu".into(),
+                    width: 0.4,
+                    points: vec![Point::new(18.19, 23.73), Point::new(28.0, 38.0), Point::new(40.73, 38.0)],
+                },
+                Trace {
+                    net: "GND".into(),
+                    layer: "B.Cu".into(),
+                    width: 0.6,
+                    points: vec![Point::new(61.27, 14.0), Point::new(61.27, 26.0), Point::new(43.27, 38.0)],
+                },
+            ],
+            vias: vec![],
+            zones: vec![],
+            rules: DesignRules::default(),
+        }
+    }
+
+    /// Demo 6: Complementary CMOS / NMOS Switch Circuit (Level-1 MOSFET test fixture).
+    pub fn demo_mosfet_switch() -> Self {
+        Self {
+            version: 2,
+            title: "NMOS Common-Source Switch".into(),
+            width: 60.0,
+            height: 40.0,
+            clearance: 0.25,
+            min_width: 0.25,
+            layers: default_layers_4(),
+            components: vec![
+                Component {
+                    id: "VDD".into(),
+                    kind: ComponentKind::DcVoltage,
+                    value: "5".into(),
+                    x: 80.0,
+                    y: 120.0,
+                    angle: 0.0,
+                    bx: 10.0,
+                    by: 10.0,
+                    board_angle: 0.0,
+                    sheet: "Main".into(),
+                    dnp: false,
+                    parameters: BTreeMap::new(),
+                },
+                Component {
+                    id: "VG".into(),
+                    kind: ComponentKind::DcVoltage,
+                    value: "3.3".into(),
+                    x: 80.0,
+                    y: 220.0,
+                    angle: 0.0,
+                    bx: 10.0,
+                    by: 25.0,
+                    board_angle: 0.0,
+                    sheet: "Main".into(),
+                    dnp: false,
+                    parameters: BTreeMap::new(),
+                },
+                Component {
+                    id: "RD".into(),
+                    kind: ComponentKind::Resistor,
+                    value: "1k".into(),
+                    x: 240.0,
+                    y: 120.0,
+                    angle: 0.0,
+                    bx: 30.0,
+                    by: 14.0,
+                    board_angle: 0.0,
+                    sheet: "Main".into(),
+                    dnp: false,
+                    parameters: BTreeMap::new(),
+                },
+                Component {
+                    id: "M1".into(),
+                    kind: ComponentKind::MosfetN,
+                    value: "2N7000".into(),
+                    x: 240.0,
+                    y: 220.0,
+                    angle: 0.0,
+                    bx: 30.0,
+                    by: 26.0,
+                    board_angle: 0.0,
+                    sheet: "Main".into(),
+                    dnp: false,
+                    parameters: BTreeMap::from([("vto".into(), "1.5".into()), ("kp".into(), "0.02".into())]),
+                },
+                Component {
+                    id: "G1".into(),
+                    kind: ComponentKind::Ground,
+                    value: String::new(),
+                    x: 240.0,
+                    y: 310.0,
+                    angle: 0.0,
+                    bx: 10.0,
+                    by: 35.0,
+                    board_angle: 0.0,
+                    sheet: "Main".into(),
+                    dnp: false,
+                    parameters: BTreeMap::new(),
+                },
+            ],
+            wires: vec![
+                Wire { from: "VDD:1".into(), to: "RD:1".into(), net: Some("VDD".into()) },
+                Wire { from: "RD:2".into(), to: "M1:1".into(), net: Some("VDRAIN".into()) },
+                Wire { from: "VG:1".into(), to: "M1:2".into(), net: Some("VGATE".into()) },
+                Wire { from: "M1:3".into(), to: "G1:1".into(), net: Some("GND".into()) },
+                Wire { from: "VDD:2".into(), to: "G1:1".into(), net: Some("GND".into()) },
+                Wire { from: "VG:2".into(), to: "G1:1".into(), net: Some("GND".into()) },
             ],
             traces: vec![],
             vias: vec![],
