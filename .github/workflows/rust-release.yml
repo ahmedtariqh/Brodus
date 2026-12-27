@@ -1,0 +1,98 @@
+name: Rust CI & Cross-Platform Release
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux GUI dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev libgtk-3-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run Rust workspace tests
+        run: cargo test --workspace --verbose
+      - name: Verify existing Node.js tests (zero regression)
+        run: npm test
+
+  release-build:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target_name: linux-x86_64
+            ext: ""
+            archive: tar.gz
+          - os: windows-latest
+            target_name: windows-x86_64
+            ext: ".exe"
+            archive: zip
+          - os: macos-latest
+            target_name: macos-arm64
+            ext: ""
+            archive: tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux GUI dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev libgtk-3-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binaries
+        run: cargo build --release -p brodus-app -p brodus-mcp
+      - name: Package Linux/macOS tarball
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp target/release/brodus-app dist/
+          cp target/release/brodus-mcp dist/
+          tar -czf "brodus-${GITHUB_REF_NAME}-${{ matrix.target_name }}.tar.gz" -C dist .
+      - name: Package Windows zip
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/release/brodus-app.exe dist/
+          Copy-Item target/release/brodus-mcp.exe dist/
+          Compress-Archive -Path dist/* -DestinationPath "brodus-$env:GITHUB_REF_NAME-${{ matrix.target_name }}.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target_name }}
+          path: brodus-*.*
+
+  publish-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: release-build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd artifacts
+          sha256sum brodus-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            artifacts/brodus-*
+            artifacts/SHA256SUMS.txt

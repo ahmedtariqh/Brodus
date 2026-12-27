@@ -1,0 +1,12 @@
+[package]
+name = "brodus-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+brodus-core = { path = "../brodus-core" }
+brodus-sim = { path = "../brodus-sim" }
+brodus-pcb = { path = "../brodus-pcb" }
+eframe.workspace = true
+egui.workspace = true
