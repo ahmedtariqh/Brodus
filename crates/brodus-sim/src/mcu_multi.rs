@@ -436,6 +436,7 @@ impl Pic14Core {
             ticks: 0,
             clock_hz: clock_hz.max(1.0),
             vdd: 5.0,
+            shadow_regs: BTreeMap::new(),
         })
     }
 
