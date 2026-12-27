@@ -3,7 +3,7 @@ use brodus_pcb::{
     autoroute_project, compute_ratsnest, export_gerber_layer, export_kicad_pcb, run_drc,
     AutorouteReport,
 };
-use brodus_sim::mcu::{McuCore, McuRunResult};
+use brodus_sim::mcu::{McuCore, McuSimResult};
 use brodus_sim::{simulate_ac, simulate_dc, simulate_transient, AcResult, DcResult, TransientResult};
 use eframe::egui;
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
@@ -28,7 +28,7 @@ struct BrodusApp {
     dc_res: Option<DcResult>,
     tran_res: Option<TransientResult>,
     ac_res: Option<AcResult>,
-    mcu_res: Option<McuRunResult>,
+    mcu_res: Option<McuSimResult>,
     sim_error: Option<String>,
     export_tab: usize,
 }
@@ -338,7 +338,7 @@ impl BrodusApp {
                     .iter()
                     .map(|s| if (s.port_b & 1) != 0 { 'H' } else { '_' })
                     .collect();
-                ui.monospace(format!("PORTB.0 Logic Trace: [{bits}] ({} cycles)", mcu.cycles_executed));
+                ui.monospace(format!("PORTB.0 Logic Trace: [{bits}] ({} cycles)", mcu.total_ticks));
             }
         });
     }

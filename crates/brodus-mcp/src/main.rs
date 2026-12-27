@@ -191,9 +191,9 @@ fn call_tool(state: &mut McpState, name: &str, args: &Value) -> Result<Value, St
             Ok(serde_json::to_value(res).unwrap())
         }
         "sim_mcu" => {
-            let cycles = args.get("cycles").and_then(Value::as_u64).unwrap_or(80) as usize;
-            let sample_every = args.get("sample_every").and_then(Value::as_u64).unwrap_or(5) as usize;
-            let blink_period = args.get("blink_period").and_then(Value::as_u64).unwrap_or(10) as u16;
+            let cycles = args.get("cycles").and_then(Value::as_u64).unwrap_or(80);
+            let sample_every = args.get("sample_every").and_then(Value::as_u64).unwrap_or(5);
+            let blink_period = args.get("blink_period").and_then(Value::as_u64).unwrap_or(10) as u32;
             let mut mcu = McuCore::demo_blink_uart(blink_period);
             let res = mcu.run(cycles, sample_every);
             Ok(serde_json::to_value(res).unwrap())
