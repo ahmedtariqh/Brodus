@@ -1341,7 +1341,7 @@ pub struct ShoveReport {
 fn net_clearance_pair(project: &Project, net_a: &str, net_b: &str) -> f64 {
     let mut clr = project.clearance;
     for r in &project.rules.nets {
-        if r.net == net_a || r.net == net_b {
+        if r.name == net_a || r.name == net_b {
             if let Some(c) = r.clearance {
                 clr = clr.max(c);
             }

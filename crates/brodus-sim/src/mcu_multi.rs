@@ -199,14 +199,9 @@ impl ArmThumbCore {
     const USART1_DR: u32 = 0x4001_1004;
 
     pub fn from_intel_hex(hex: &str, clock_hz: f64) -> Result<Self, String> {
-        let img = parse_intel_hex(hex)?;
-        let max_addr = img.keys().copied().max().unwrap_or(0) as usize;
-        let len = (max_addr + 8).max(64);
-        let mut flash = vec![0u8; len];
-        for (addr, byte) in img {
-            if (addr as usize) < flash.len() {
-                flash[addr as usize] = byte;
-            }
+        let mut flash = parse_intel_hex(hex)?;
+        if flash.len() < 64 {
+            flash.resize(64, 0);
         }
         Ok(Self {
             r: [0; 16],
@@ -597,14 +592,9 @@ impl Rv32Core {
     const GPIO_IN_REG: u32 = 0x6000_403C;
 
     pub fn from_intel_hex(hex: &str, clock_hz: f64) -> Result<Self, String> {
-        let img = parse_intel_hex(hex)?;
-        let max_addr = img.keys().copied().max().unwrap_or(0) as usize;
-        let len = (max_addr + 8).max(64);
-        let mut flash = vec![0u8; len];
-        for (addr, byte) in img {
-            if (addr as usize) < flash.len() {
-                flash[addr as usize] = byte;
-            }
+        let mut flash = parse_intel_hex(hex)?;
+        if flash.len() < 64 {
+            flash.resize(64, 0);
         }
         Ok(Self {
             x: [0; 32],
@@ -855,7 +845,7 @@ impl ScriptMcuCore {
         digits.parse::<u8>().ok()
     }
 
-    fn extract_parens(line: &str, prefix: &str) -> Option<&str> {
+    fn extract_parens<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
         let idx = line.find(prefix)?;
         let rest = &line[idx + prefix.len()..];
         let start = rest.find('(')?;
