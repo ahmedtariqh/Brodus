@@ -549,7 +549,7 @@ impl IdePanelState {
         ui.horizontal_wrapped(|ui| {
             ui.strong(format!("PlatformIO IDE — {} [env:{}]", self.project.name, self.project.active_env));
             ui.separator();
-            if ui.button("🔨 Build").clicked() {
+            if ui.button("Build").clicked() {
                 let res = build_project(&self.project, None);
                 self.status_banner = if res.ok {
                     format!(
@@ -566,7 +566,7 @@ impl IdePanelState {
                 self.last_build = Some(res);
                 self.bottom_tab = IdeBottomTab::Problems;
             }
-            if ui.button("⚡ Upload to Live 3D Sim").clicked() {
+            if ui.button("Upload to Live 3D").clicked() {
                 let res = build_project(&self.project, None);
                 if res.ok {
                     let arch = McuArch::from_name(&res.target_sim_arch).unwrap_or(McuArch::ArmCortexM);
@@ -582,18 +582,18 @@ impl IdePanelState {
                 }
                 self.last_build = Some(res);
             }
-            if ui.button("🔍 Check (pio check)").clicked() {
+            if ui.button("Check").clicked() {
                 self.check_findings = check_project(&self.project);
                 self.status_banner = format!("Static analysis complete: {} finding(s)", self.check_findings.len());
                 self.bottom_tab = IdeBottomTab::Problems;
             }
-            if ui.button("🧪 Test (pio test)").clicked() {
+            if ui.button("Unit Tests").clicked() {
                 let rep = run_tests(&self.project);
                 self.status_banner = format!("Unity tests: {}/{} passed", rep.passed, rep.total);
                 self.last_tests = Some(rep);
                 self.bottom_tab = IdeBottomTab::TestResults;
             }
-            if ui.button("🐞 Step Debug").clicked() {
+            if ui.button("Step Debug").clicked() {
                 mcu.step();
                 self.status_banner = format!("Stepped MCU -> tick {} | GPIO OUT 0x{:02X}", mcu.ticks(), mcu.gpio_out());
             }
@@ -871,9 +871,9 @@ impl AiPanelState {
 
     pub fn draw_ui(&mut self, ui: &mut egui::Ui, context_snapshot: String) {
         ui.horizontal(|ui| {
-            ui.strong("🤖 Brodus AI Copilot");
+            ui.strong("Brodus AI Copilot");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("✕").clicked() {
+                if ui.small_button("Close").clicked() {
                     self.open = false;
                 }
             });
