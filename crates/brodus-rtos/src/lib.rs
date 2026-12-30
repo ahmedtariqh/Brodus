@@ -1240,14 +1240,14 @@ pub fn import_simso_xml(xml: &str) -> Result<SimConfig, String> {
     cfg.tasks.clear();
     for line in xml.lines() {
         let l = line.trim();
-        if l.starts_with("<simulation") {
+        if l.starts_with("<simulation ") {
             if let Some(cpm) = xml_attr(l, "cycles_per_ms").and_then(|s| s.parse::<u64>().ok()) {
                 cfg.cycles_per_ms = cpm.max(100);
             }
             if let Some(dur) = xml_attr(l, "duration").and_then(|s| s.parse::<f64>().ok()) {
                 cfg.duration_ms = (dur / cfg.cycles_per_ms as f64).max(1.0);
             }
-        } else if l.starts_with("<processor") {
+        } else if l.starts_with("<processor ") {
             let id = xml_attr(l, "id").and_then(|s| s.parse::<u32>().ok()).unwrap_or(cfg.processors.len() as u32);
             let name = xml_attr(l, "name").unwrap_or("CPU").to_string();
             let speed = xml_attr(l, "speed").and_then(|s| s.parse::<f64>().ok()).unwrap_or(1.0);
@@ -1255,7 +1255,7 @@ pub fn import_simso_xml(xml: &str) -> Result<SimConfig, String> {
             p.name = name;
             p.speed = speed;
             cfg.processors.push(p);
-        } else if l.starts_with("<task") {
+        } else if l.starts_with("<task ") {
             let id = xml_attr(l, "id").and_then(|s| s.parse::<u32>().ok()).unwrap_or((cfg.tasks.len() + 1) as u32);
             let name = xml_attr(l, "name").unwrap_or("Task").to_string();
             let period = xml_attr(l, "period").and_then(|s| s.parse::<f64>().ok()).unwrap_or(20.0);
