@@ -10,6 +10,8 @@ brodus-sim = { path = "../brodus-sim" }
 brodus-pcb = { path = "../brodus-pcb" }
 brodus-ide = { path = "../brodus-ide" }
 brodus-ai = { path = "../brodus-ai" }
+brodus-saturn = { path = "../brodus-saturn" }
+brodus-rtos = { path = "../brodus-rtos" }
 eframe.workspace = true
 egui.workspace = true
 serde_json.workspace = true

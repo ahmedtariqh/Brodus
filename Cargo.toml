@@ -6,12 +6,14 @@ members = [
     "crates/brodus-pcb",
     "crates/brodus-ide",
     "crates/brodus-ai",
+    "crates/brodus-saturn",
+    "crates/brodus-rtos",
     "crates/brodus-mcp",
     "crates/brodus-app",
 ]
 
 [workspace.package]
-version = "0.9.0"
+version = "0.10.0"
 edition = "2021"
 license = "Apache-2.0"
 

@@ -1,5 +1,15 @@
-#![recursion_limit = "256"]
+#![recursion_limit = "512"]
 use brodus_core::{Component, ComponentKind, CopperZone, Point, Project, Wire};
+use brodus_rtos::{
+    analyze_schedulability, compare_schedulers, export_simso_xml, generate_freertos_c,
+    generate_taskset, generate_zephyr_c, run_simulation, ProcessorSpec, SchedulerKind, SimConfig,
+};
+use brodus_saturn::{
+    calc_bandwidth_and_wavelength, calc_conductor_impedance, calc_conductor_properties,
+    calc_conductor_spacing, calc_differential_pair, calc_padstack_bga, calc_pdn_impedance,
+    calc_planar_inductor, calc_via_properties, ConductorInput, DiffPairInput, ImpedanceInput,
+    SpacingClass, SpiralShape, ViaInput,
+};
 use brodus_pcb::{
     autoroute_project, export_centroid_csv, export_excellon_drill, export_gerber_layer,
     export_kicad_pcb, generate_zone_fill, run_drc, shove_route_segment, ShoveRequest, ShoveStyle,
@@ -32,6 +42,7 @@ struct McpState {
     live_session: Option<LiveMcpSession>,
     ide_project: IdeProject,
     datasheets: DatasheetManager,
+    rtos_cfg: SimConfig,
 }
 
 impl Default for McpState {
@@ -41,6 +52,7 @@ impl Default for McpState {
             live_session: None,
             ide_project: scaffold_project("BrodusFirmware", "disco_f407vg", Some("stm32cube"), Some(115200)).unwrap_or_else(|_| IdeProject { name: "BrodusFirmware".into(), active_env: "uno".into(), config: Default::default(), files: BTreeMap::new() }),
             datasheets: DatasheetManager::new(),
+            rtos_cfg: SimConfig::preset_esp32_dual_core(),
         }
     }
 }
@@ -455,6 +467,56 @@ fn tool_definitions() -> Value {
                 },
                 "required": ["part"]
             }
+        },
+        {
+            "name": "saturn_conductor",
+            "description": "Saturn PCB Conductor Properties (IPC-2152 / IPC-2221): max current, width solver, DC resistance, Vdrop, skin depth, Tg warning.",
+            "inputSchema": { "type": "object", "properties": { "width_mm": { "type": "number" }, "copper_oz": { "type": "number" }, "temp_rise_c": { "type": "number" }, "target_current_a": { "type": "number" } } }
+        },
+        {
+            "name": "saturn_impedance",
+            "description": "Saturn PCB Conductor Impedance (Hammerstad-Jensen Microstrip, Stripline, CPW) with inverse target Z0 width solver.",
+            "inputSchema": { "type": "object", "properties": { "width_mm": { "type": "number" }, "height_mm": { "type": "number" }, "er": { "type": "number" }, "target_z0_ohm": { "type": "number" } } }
+        },
+        {
+            "name": "saturn_diff_pair",
+            "description": "Saturn PCB Differential Pairs & Crosstalk (Zdiff, Zodd, Zeven, Zcomm, Kb, NEXT, FEXT, Lsat).",
+            "inputSchema": { "type": "object", "properties": { "width_mm": { "type": "number" }, "spacing_mm": { "type": "number" }, "height_mm": { "type": "number" }, "er": { "type": "number" }, "target_zdiff_ohm": { "type": "number" } } }
+        },
+        {
+            "name": "saturn_via",
+            "description": "Saturn PCB Via Properties (Cvia, Lvia, Zvia, f_res, IPC-2152 current, Rth array, aspect ratio).",
+            "inputSchema": { "type": "object", "properties": { "hole_diameter_mm": { "type": "number" }, "pad_diameter_mm": { "type": "number" }, "antipad_diameter_mm": { "type": "number" }, "via_height_mm": { "type": "number" }, "parallel_vias": { "type": "integer" } } }
+        },
+        {
+            "name": "saturn_spacing_pdn_inductor",
+            "description": "Saturn PCB IPC-2221B/C spacing, IPC-7351A Padstack/BGA escape, PDN impedance, Planar Spiral Inductor, and RF wavelength/bandwidth.",
+            "inputSchema": { "type": "object", "properties": { "mode": { "type": "string", "enum": ["spacing", "padstack_bga", "pdn", "inductor", "rf_bandwidth"] }, "voltage": { "type": "number" }, "is_ac_rms": { "type": "boolean" }, "turns": { "type": "number" } }, "required": ["mode"] }
+        },
+        {
+            "name": "rtos_simulate",
+            "description": "SimSo discrete-event multiprocessor RTOS simulation returning Gantt timeline, deadline misses, preemptions, migrations, and CPU utilization.",
+            "inputSchema": { "type": "object", "properties": { "scheduler": { "type": "string" }, "cpus": { "type": "integer" }, "duration_ms": { "type": "number" } } }
+        },
+        {
+            "name": "rtos_analyze",
+            "description": "Exact RTOS analytical schedulability tests (Liu-Layland, Hyperbolic Bound, Exact RTA, EDF-DBF, GFB, Baker density).",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "rtos_compare_schedulers",
+            "description": "Compare P-RM, P-EDF, G-RM, G-EDF, EDZL, and RUN side-by-side on the active RTOS task set.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "rtos_generate_taskset",
+            "description": "Generate synthetic periodic task sets using Stafford RandFixedSum / UUniFast-Discard for a target total utilization U.",
+            "inputSchema": { "type": "object", "properties": { "n_tasks": { "type": "integer" }, "utilization": { "type": "number" }, "seed": { "type": "integer" } } }
+        },
+        {
+            "name": "rtos_export",
+            "description": "Export the active SimSo RTOS task set to FreeRTOS C, Zephyr C, or SimSo XML.",
+            "inputSchema": { "type": "object", "properties": { "format": { "type": "string", "enum": ["freertos", "zephyr", "xml"] } }, "required": ["format"] }
         }
     ])
 }
@@ -1051,6 +1113,103 @@ fn call_tool(state: &mut McpState, name: &str, args: &Value) -> Result<Value, St
             let ds = state.datasheets.lookup(part, pull_live, url)?;
             Ok(serde_json::to_value(&ds).map_err(|e| e.to_string())?)
         }
+        "saturn_conductor" => {
+            let mut inp = ConductorInput::default();
+            if let Some(v) = args.get("width_mm").and_then(|v| v.as_f64()) { inp.width_mm = v; }
+            if let Some(v) = args.get("copper_oz").and_then(|v| v.as_f64()) { inp.copper_oz = v; }
+            if let Some(v) = args.get("temp_rise_c").and_then(|v| v.as_f64()) { inp.temp_rise_c = v; }
+            if let Some(v) = args.get("target_current_a").and_then(|v| v.as_f64()) { inp.target_current_a = Some(v); }
+            Ok(serde_json::to_value(calc_conductor_properties(&inp)).map_err(|e| e.to_string())?)
+        }
+        "saturn_impedance" => {
+            let mut inp = ImpedanceInput::default();
+            if let Some(v) = args.get("width_mm").and_then(|v| v.as_f64()) { inp.width_mm = v; }
+            if let Some(v) = args.get("height_mm").and_then(|v| v.as_f64()) { inp.height_mm = v; }
+            if let Some(v) = args.get("er").and_then(|v| v.as_f64()) { inp.er = v; }
+            if let Some(v) = args.get("target_z0_ohm").and_then(|v| v.as_f64()) { inp.target_z0_ohm = Some(v); }
+            Ok(serde_json::to_value(calc_conductor_impedance(&inp)).map_err(|e| e.to_string())?)
+        }
+        "saturn_diff_pair" => {
+            let mut inp = DiffPairInput::default();
+            if let Some(v) = args.get("width_mm").and_then(|v| v.as_f64()) { inp.width_mm = v; }
+            if let Some(v) = args.get("spacing_mm").and_then(|v| v.as_f64()) { inp.spacing_mm = v; }
+            if let Some(v) = args.get("height_mm").and_then(|v| v.as_f64()) { inp.height_mm = v; }
+            if let Some(v) = args.get("er").and_then(|v| v.as_f64()) { inp.er = v; }
+            if let Some(v) = args.get("target_zdiff_ohm").and_then(|v| v.as_f64()) { inp.target_zdiff_ohm = v; }
+            Ok(serde_json::to_value(calc_differential_pair(&inp)).map_err(|e| e.to_string())?)
+        }
+        "saturn_via" => {
+            let mut inp = ViaInput::default();
+            if let Some(v) = args.get("hole_diameter_mm").and_then(|v| v.as_f64()) { inp.hole_diameter_mm = v; }
+            if let Some(v) = args.get("pad_diameter_mm").and_then(|v| v.as_f64()) { inp.pad_diameter_mm = v; }
+            if let Some(v) = args.get("antipad_diameter_mm").and_then(|v| v.as_f64()) { inp.antipad_diameter_mm = v; }
+            if let Some(v) = args.get("via_height_mm").and_then(|v| v.as_f64()) { inp.via_height_mm = v; }
+            if let Some(v) = args.get("parallel_vias").and_then(|v| v.as_u64()) { inp.parallel_vias = v as u32; }
+            Ok(serde_json::to_value(calc_via_properties(&inp)).map_err(|e| e.to_string())?)
+        }
+        "saturn_spacing_pdn_inductor" => {
+            let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("spacing");
+            match mode {
+                "spacing" => {
+                    let v = args.get("voltage").and_then(|v| v.as_f64()).unwrap_or(48.0);
+                    let rms = args.get("is_ac_rms").and_then(|v| v.as_bool()).unwrap_or(false);
+                    Ok(serde_json::to_value(calc_conductor_spacing(v, rms, SpacingClass::B2ExtBareLowAlt)).map_err(|e| e.to_string())?)
+                }
+                "padstack_bga" => Ok(serde_json::to_value(calc_padstack_bga(0.8, 0.5, true, 0.8, 0.1, 1, 0.8, 0.8)).map_err(|e| e.to_string())?),
+                "pdn" => Ok(serde_json::to_value(calc_pdn_impedance(1.2, 10.0, 50.0, 5.0, 25.0, 0.1, 4.4, 100.0)).map_err(|e| e.to_string())?),
+                "inductor" => {
+                    let turns = args.get("turns").and_then(|v| v.as_f64()).unwrap_or(5.0);
+                    Ok(serde_json::to_value(calc_planar_inductor(SpiralShape::Square, turns, 0.25, 0.25, 10.0)).map_err(|e| e.to_string())?)
+                }
+                _ => Ok(serde_json::to_value(calc_bandwidth_and_wavelength(150.0, 2.4, 3.4, 0.25, 7.0)).map_err(|e| e.to_string())?),
+            }
+        }
+        "rtos_simulate" => {
+            if let Some(s) = args.get("scheduler").and_then(|v| v.as_str()) {
+                state.rtos_cfg.scheduler = match s.to_ascii_lowercase().as_str() {
+                    "rm" => SchedulerKind::Rm,
+                    "dm" => SchedulerKind::Dm,
+                    "edf" => SchedulerKind::Edf,
+                    "p-rm" | "prm" => SchedulerKind::PRm,
+                    "p-edf" | "pedf" => SchedulerKind::PEdf,
+                    "g-rm" | "grm" => SchedulerKind::GRm,
+                    "g-edf" | "gedf" => SchedulerKind::GEdf,
+                    "edzl" => SchedulerKind::Edzl,
+                    "edf-us" => SchedulerKind::EdfUs,
+                    "run" => SchedulerKind::Run,
+                    "lre-tl" => SchedulerKind::LreTl,
+                    _ => SchedulerKind::GEdf,
+                };
+            }
+            if let Some(n) = args.get("cpus").and_then(|v| v.as_u64()) {
+                state.rtos_cfg.processors = (0..n.clamp(1, 8) as u32).map(ProcessorSpec::standard).collect();
+            }
+            if let Some(d) = args.get("duration_ms").and_then(|v| v.as_f64()) {
+                state.rtos_cfg.duration_ms = d.clamp(10.0, 2000.0);
+            }
+            Ok(serde_json::to_value(run_simulation(&state.rtos_cfg)).map_err(|e| e.to_string())?)
+        }
+        "rtos_analyze" => Ok(serde_json::to_value(analyze_schedulability(&state.rtos_cfg)).map_err(|e| e.to_string())?),
+        "rtos_compare_schedulers" => Ok(serde_json::to_value(compare_schedulers(
+            &state.rtos_cfg,
+            &[SchedulerKind::PRm, SchedulerKind::PEdf, SchedulerKind::GRm, SchedulerKind::GEdf, SchedulerKind::Edzl, SchedulerKind::Run],
+        )).map_err(|e| e.to_string())?),
+        "rtos_generate_taskset" => {
+            let n = args.get("n_tasks").and_then(|v| v.as_u64()).unwrap_or(6) as usize;
+            let u = args.get("utilization").and_then(|v| v.as_f64()).unwrap_or(1.4);
+            let seed = args.get("seed").and_then(|v| v.as_u64()).unwrap_or(42);
+            state.rtos_cfg.tasks = generate_taskset(n, u, 10.0, 100.0, true, seed);
+            Ok(serde_json::to_value(&state.rtos_cfg.tasks).map_err(|e| e.to_string())?)
+        }
+        "rtos_export" => {
+            let fmt = args.get("format").and_then(|v| v.as_str()).unwrap_or("freertos");
+            let code = match fmt {
+                "zephyr" => generate_zephyr_c(&state.rtos_cfg),
+                "xml" => export_simso_xml(&state.rtos_cfg),
+                _ => generate_freertos_c(&state.rtos_cfg),
+            };
+            Ok(json!({ "format": fmt, "code": code }))
+        }
         _ => Err(format!("Unknown tool: {name}")),
     }
 }
@@ -1241,7 +1400,7 @@ mod tests {
     fn mcp_full_editing_sim_and_manufacturing_roundtrip() {
         let mut state = McpState::default();
         let list = handle_request(&mut state, &json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 39);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 49);
 
         let add = handle_request(&mut state, &json!({
             "jsonrpc":"2.0","id":2,"method":"tools/call",
@@ -1344,4 +1503,25 @@ mod tests {
         assert!(ds["result"]["content"][0]["text"].as_str().unwrap().contains("STMicroelectronics"));
     }
 
+    #[test]
+    fn mcp_v09_saturn_pcb_and_simso_rtos() {
+        let mut state = McpState::default();
+        let imp = handle_request(&mut state, &json!({
+            "jsonrpc":"2.0","id":30,"method":"tools/call",
+            "params":{"name":"saturn_impedance","arguments":{"width_mm":0.28,"height_mm":0.15,"er":4.4,"target_z0_ohm":50.0}}
+        })).unwrap();
+        assert!(imp["result"]["content"][0]["text"].as_str().unwrap().contains("z0_ohm"));
+
+        let sim = handle_request(&mut state, &json!({
+            "jsonrpc":"2.0","id":31,"method":"tools/call",
+            "params":{"name":"rtos_simulate","arguments":{"scheduler":"g-edf","cpus":2,"duration_ms":100.0}}
+        })).unwrap();
+        assert!(sim["result"]["content"][0]["text"].as_str().unwrap().contains("total_deadline_misses"));
+
+        let exp = handle_request(&mut state, &json!({
+            "jsonrpc":"2.0","id":32,"method":"tools/call",
+            "params":{"name":"rtos_export","arguments":{"format":"freertos"}}
+        })).unwrap();
+        assert!(exp["result"]["content"][0]["text"].as_str().unwrap().contains("xTaskCreatePinnedToCore"));
+    }
 }

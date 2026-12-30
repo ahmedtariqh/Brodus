@@ -820,8 +820,42 @@ pub fn brodus_app_tool_specs() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
+            name: "saturn_pcb_calc".into(),
+            description: "Run any Saturn PCB Toolkit engineering calculator ('conductor', 'impedance', 'diff_pair', 'via', 'spacing', 'padstack_bga', 'pdn', 'inductor', 'rf_misc').".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "calc": { "type": "string" },
+                    "width_mm": { "type": "number" },
+                    "height_mm": { "type": "number" },
+                    "spacing_mm": { "type": "number" },
+                    "copper_oz": { "type": "number" },
+                    "er": { "type": "number" },
+                    "voltage": { "type": "number" },
+                    "target_z0": { "type": "number" }
+                },
+                "required": ["calc"]
+            }),
+        },
+        ToolSpec {
+            name: "rtos_simso_run".into(),
+            description: "Run the SimSo multiprocessor RTOS simulator, analytical schedulability tests (LL/Hyperbolic/RTA/DBF/GFB), scheduler comparison, or FreeRTOS/Zephyr C code export.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["simulate", "analyze", "compare", "generate_taskset", "export_freertos", "export_zephyr", "export_xml"] },
+                    "scheduler": { "type": "string" },
+                    "cpus": { "type": "integer" },
+                    "duration_ms": { "type": "number" },
+                    "n_tasks": { "type": "integer" },
+                    "utilization": { "type": "number" }
+                },
+                "required": ["action"]
+            }),
+        },
+        ToolSpec {
             name: "ui_switch_tab".into(),
-            description: "Switch the Brodus UI tab ('schematic', 'pcb', 'pcb3d', 'simulation', 'registers', 'ide', 'manufacturing').".into(),
+            description: "Switch the Brodus UI tab ('schematic', 'pcb', 'pcb3d', 'simulation', 'registers', 'ide', 'saturn', 'rtos', 'manufacturing').".into(),
             parameters: json!({
                 "type": "object",
                 "properties": { "tab": { "type": "string" } },

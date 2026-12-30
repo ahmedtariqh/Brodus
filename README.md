@@ -5,14 +5,14 @@
 [![Rust](https://img.shields.io/badge/built%20with-Rust-orange?style=flat-square)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-475569?style=flat-square)](https://github.com/ahmedtariqh/Brodus/releases/latest)
 
-**Brodus** is a fast, Apache-2.0 licensed **Rust desktop EDA & Embedded Systems workbench** combining **Altium Designer**-style schematic capture and 4-layer PCB layout, **Proteus VSM**-style live mixed-signal multi-MCU simulation, an **Animated Hardware Register Configurator**, a **PlatformIO-compatible Embedded IDE**, a **BYOK Embedded AI Copilot with Datasheet Pulling**, and a **39-tool MCP server** — all in a single native binary with zero cloud lock-in.
+**Brodus** is a fast, Apache-2.0 licensed **Rust desktop EDA & Embedded Systems workbench** combining **Altium Designer**-style schematic capture and 4-layer PCB layout, **Proteus VSM**-style live mixed-signal multi-MCU simulation, an **Animated Hardware Register Configurator**, a **PlatformIO-compatible Embedded IDE**, a **BYOK Embedded AI Copilot with Datasheet Pulling**, and a **49-tool MCP server** — all in a single native binary with zero cloud lock-in.
 
 ---
 
 ## Table of Contents
 
 - [Features](#features)
-- [Latest Features / What's New (v0.9.0)](#latest-features--whats-new-v090)
+- [Latest Features / What's New (v0.10.0)](#latest-features--whats-new-v090)
 - [Folder & Architecture Structure](#folder--architecture-structure)
 - [Getting Started](#getting-started)
 - [Documentation](#documentation)
@@ -37,7 +37,7 @@
 
 ---
 
-## Latest Features / What's New (v0.9.0)
+## Latest Features / What's New (v0.10.0)
 
 - **Complete Altium + Proteus Desktop Shell Overhaul**: Replaced the flat button strip and bare default `egui` panels with a cohesive dark-slate CAD UI, vector icon toolbar (zero emoji chrome), full menu bar with shortcuts, document tabs, cross-probing `Projects` / `Devices (P)` navigator, editable `Properties` inspector (Designator rename with wire cascade, Value, Sheet, DNP, SCH/PCB coords, key/value Parameters), collapsible `Messages` / `ERC` / `DRC` / `UART` dock, and always-visible Proteus VCR simulation transport bar (`F12`/`F10`).
 - **Fixed Z-Layered 3D PCB Renderer**: Eliminated the painter-sorting bug where the FR-4 substrate could cover traces and components; added axial resistor color bands, IC gull-wing leads + pin-1 dimple, blue electrolytic capacitors, glowing LED domes, mounting holes, voltage legend, 6 solder mask colors, camera presets, and gridded live scope footer.
@@ -72,13 +72,13 @@
 │   ├── brodus-pcb/               # 4-layer DRC, A* autorouter, push-shove router & CAM exports
 │   ├── brodus-ide/               # PlatformIO-compatible INI, boards, libs, build/check/test
 │   ├── brodus-ai/                # BYOK/Custom AI client, datasheet KB + live puller & worker
-│   └── brodus-mcp/               # 39-tool MCP JSON-RPC 2.0 stdio server
+│   └── brodus-mcp/               # 49-tool MCP JSON-RPC 2.0 stdio server
 ├── docs/                         # Architecture, MCP, integrations & parity roadmap docs
 ├── examples/                     # Sample MCP and job specification files
 ├── scripts/                      # Helper Node.js / Python scripts for legacy web workbench
 ├── src/                          # Legacy browser prototype source
 ├── test/                         # Legacy Node.js test suite
-├── Cargo.toml                    # Rust workspace manifest (v0.9.0)
+├── Cargo.toml                    # Rust workspace manifest (v0.10.0)
 ├── index.html                    # Legacy browser prototype entry
 ├── package.json                  # Legacy web scripts & test runner
 ├── LICENSE                       # Apache-2.0 license
@@ -125,7 +125,7 @@ No environment variables are required to run Brodus. AI Copilot API keys and cus
 # Launch the native Brodus desktop workbench
 cargo run --release -p brodus-app
 
-# Run the 39-tool MCP stdio server
+# Run the 49-tool MCP stdio server
 cargo run --release -p brodus-mcp
 ```
 
@@ -198,3 +198,9 @@ If Brodus helps your electronics, PCB, or firmware projects, consider supporting
 ## License
 
 Licensed under the [Apache License 2.0](LICENSE).
+
+
+## Saturn PCB Toolkit (`brodus-saturn`) & SimSo RTOS Simulator (`brodus-rtos`) — New in v0.10.0
+
+- **Saturn PCB Engineering Toolkit (`brodus-saturn`)**: All 20 Saturn PCB v8.48 calculators in pure Rust — IPC-2152 & IPC-2221A/B conductor properties, Hammerstad-Jensen microstrip/stripline/CPW impedance + inverse target $Z_0$ width solver, 6-topology differential pairs & crosstalk (NEXT/FEXT/$L_{sat}$), via & differential via parasitics + thermal arrays, IPC-2221B/C Table 6-1 spacing, IPC-7351A padstack & BGA escape routing, PDN target impedance & plane capacitance, planar spiral inductors (Modified Wheeler & Mohan), bandwidth/wavelength, Onderdonk fusing current, thermal management, embedded resistors, PPM/XTAL, Pi/T pad attenuators, reactance, and AWG wire gauge tables.
+- **SimSo Multiprocessor RTOS Simulator (`brodus-rtos`)**: Deterministic discrete-event scheduling kernel with 20 real-time schedulers (`RM`, `DM`, `FP`, `EDF`, `P-RM`, `P-DM`, `P-FP`, `P-EDF`, `G-RM`, `G-DM`, `G-FP`, `G-EDF`, `G-FL`, `EDZL`, `EDF-US`, `LLF`, `M-LLF`, `RUN`, `LRE-TL`, `BF`), bin-packing heuristics, context-switch/migration overheads, PIP & PCP/SRP resource locking, UUniFast & RandFixedSum task generators, exact analytical schedulability tests (Liu-Layland, Hyperbolic, RTA, EDF-DBF, GFB, Baker), 60fps zoomable Gantt chart, SimSo `.xml` export, and FreeRTOS / Zephyr C code generation.

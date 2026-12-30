@@ -1,4 +1,5 @@
 mod panels;
+mod panels_v09;
 mod pcb_3d;
 mod pcb_view;
 mod sim_view;
@@ -50,6 +51,8 @@ enum Tab {
     Simulation,
     Registers,
     EmbeddedIde,
+    SaturnPcb,
+    RtosSim,
     Manufacturing,
 }
 
@@ -407,6 +410,8 @@ struct BrodusApp {
     reg_panel: RegPanelState,
     ide_panel: IdePanelState,
     ai_panel: AiPanelState,
+    saturn_panel: panels_v09::SaturnPanelState,
+    rtos_panel: panels_v09::RtosPanelState,
 }
 
 impl Default for BrodusApp {
@@ -488,6 +493,8 @@ impl Default for BrodusApp {
             reg_panel: RegPanelState::default(),
             ide_panel: IdePanelState::default(),
             ai_panel: AiPanelState::default(),
+            saturn_panel: panels_v09::SaturnPanelState::default(),
+            rtos_panel: panels_v09::RtosPanelState::default(),
         };
         app.log_msg("info", "Loaded demo project: Multi-MCU Live 3D Board (4-layer PCB + AVR8 MCU).");
         app.on_project_changed(true);
@@ -1396,6 +1403,8 @@ impl BrodusApp {
                 (Tab::Simulation, "SIM", "Analysis & Scopes", Palette::WARN),
                 (Tab::Registers, "REG", "Registers", Color32::from_rgb(168, 116, 232)),
                 (Tab::EmbeddedIde, "IDE", "Firmware IDE", Palette::ACCENT_HI),
+                (Tab::SaturnPcb, "PCB+", "Saturn PCB", Color32::from_rgb(245, 158, 11)),
+                (Tab::RtosSim, "RTOS", "SimSo RTOS", Color32::from_rgb(56, 189, 248)),
                 (Tab::Manufacturing, "OUT", "Fabrication", Palette::TEXT_SEC),
             ];
             for (t, chip, label, col) in tabs {
@@ -1459,6 +1468,8 @@ impl BrodusApp {
                                 (Tab::Pcb3D, "Board 3D View"),
                                 (Tab::Simulation, "Oscilloscope & Bode"),
                                 (Tab::EmbeddedIde, "Firmware Project"),
+                                (Tab::SaturnPcb, "Saturn PCB Toolkit"),
+                                (Tab::RtosSim, "SimSo RTOS Scheduler"),
                             ] {
                                 if ui.selectable_label(self.tab == tab, name).clicked() {
                                     self.tab = tab;
@@ -2865,6 +2876,8 @@ impl BrodusApp {
             Tab::Simulation => "Simulation & Scopes",
             Tab::Registers => "Animated Registers",
             Tab::EmbeddedIde => "PlatformIO Embedded IDE",
+            Tab::SaturnPcb => "Saturn PCB Engineering Toolkit",
+            Tab::RtosSim => "SimSo RTOS Multiprocessor Simulator",
             Tab::Manufacturing => "Manufacturing",
         };
         format!(
@@ -3094,6 +3107,79 @@ impl BrodusApp {
                     self.ai_panel.ds_selected = Some(ds.clone());
                     Ok(serde_json::to_value(&ds).map_err(|e| e.to_string())?)
                 }
+                "saturn_pcb_calc" => {
+                    let calc = call.arguments.get("calc").and_then(|v| v.as_str()).unwrap_or("impedance");
+                    self.tab = Tab::SaturnPcb;
+                    match calc {
+                        "conductor" => {
+                            if let Some(v) = call.arguments.get("width_mm").and_then(|v| v.as_f64()) { self.saturn_panel.conductor.width_mm = v; }
+                            if let Some(v) = call.arguments.get("copper_oz").and_then(|v| v.as_f64()) { self.saturn_panel.conductor.copper_oz = v; }
+                            Ok(serde_json::to_value(brodus_saturn::calc_conductor_properties(&self.saturn_panel.conductor)).map_err(|e| e.to_string())?)
+                        }
+                        "diff_pair" => {
+                            if let Some(v) = call.arguments.get("width_mm").and_then(|v| v.as_f64()) { self.saturn_panel.diff_pair.width_mm = v; }
+                            if let Some(v) = call.arguments.get("spacing_mm").and_then(|v| v.as_f64()) { self.saturn_panel.diff_pair.spacing_mm = v; }
+                            if let Some(v) = call.arguments.get("height_mm").and_then(|v| v.as_f64()) { self.saturn_panel.diff_pair.height_mm = v; }
+                            Ok(serde_json::to_value(brodus_saturn::calc_differential_pair(&self.saturn_panel.diff_pair)).map_err(|e| e.to_string())?)
+                        }
+                        "via" => Ok(serde_json::to_value(brodus_saturn::calc_via_properties(&self.saturn_panel.via)).map_err(|e| e.to_string())?),
+                        "spacing" => {
+                            let v = call.arguments.get("voltage").and_then(|v| v.as_f64()).unwrap_or(self.saturn_panel.spacing_v);
+                            self.saturn_panel.spacing_v = v;
+                            Ok(serde_json::to_value(brodus_saturn::calc_conductor_spacing(v, false, self.saturn_panel.spacing_class)).map_err(|e| e.to_string())?)
+                        }
+                        _ => {
+                            if let Some(v) = call.arguments.get("width_mm").and_then(|v| v.as_f64()) { self.saturn_panel.impedance.width_mm = v; }
+                            if let Some(v) = call.arguments.get("height_mm").and_then(|v| v.as_f64()) { self.saturn_panel.impedance.height_mm = v; }
+                            if let Some(v) = call.arguments.get("er").and_then(|v| v.as_f64()) { self.saturn_panel.impedance.er = v; }
+                            if let Some(v) = call.arguments.get("target_z0").and_then(|v| v.as_f64()) { self.saturn_panel.impedance.target_z0_ohm = Some(v); }
+                            Ok(serde_json::to_value(brodus_saturn::calc_conductor_impedance(&self.saturn_panel.impedance)).map_err(|e| e.to_string())?)
+                        }
+                    }
+                }
+                "rtos_simso_run" => {
+                    let action = call.arguments.get("action").and_then(|v| v.as_str()).unwrap_or("simulate");
+                    self.tab = Tab::RtosSim;
+                    if let Some(n) = call.arguments.get("cpus").and_then(|v| v.as_u64()) {
+                        self.rtos_panel.config.processors = (0..n.clamp(1, 8) as u32).map(brodus_rtos::ProcessorSpec::standard).collect();
+                    }
+                    if let Some(d) = call.arguments.get("duration_ms").and_then(|v| v.as_f64()) {
+                        self.rtos_panel.config.duration_ms = d.clamp(10.0, 2000.0);
+                    }
+                    match action {
+                        "analyze" => Ok(serde_json::to_value(brodus_rtos::analyze_schedulability(&self.rtos_panel.config)).map_err(|e| e.to_string())?),
+                        "compare" => {
+                            let rows = brodus_rtos::compare_schedulers(
+                                &self.rtos_panel.config,
+                                &[brodus_rtos::SchedulerKind::PRm, brodus_rtos::SchedulerKind::PEdf, brodus_rtos::SchedulerKind::GEdf, brodus_rtos::SchedulerKind::Edzl, brodus_rtos::SchedulerKind::Run],
+                            );
+                            self.rtos_panel.comparison = rows.clone();
+                            Ok(serde_json::to_value(rows).map_err(|e| e.to_string())?)
+                        }
+                        "export_freertos" => {
+                            let code = brodus_rtos::generate_freertos_c(&self.rtos_panel.config);
+                            self.rtos_panel.exported_code = code.clone();
+                            self.rtos_panel.export_label = "FreeRTOS C Code".into();
+                            Ok(json!({ "code": code }))
+                        }
+                        "export_zephyr" => {
+                            let code = brodus_rtos::generate_zephyr_c(&self.rtos_panel.config);
+                            self.rtos_panel.exported_code = code.clone();
+                            self.rtos_panel.export_label = "Zephyr C Code".into();
+                            Ok(json!({ "code": code }))
+                        }
+                        "export_xml" => {
+                            let xml = brodus_rtos::export_simso_xml(&self.rtos_panel.config);
+                            self.rtos_panel.exported_code = xml.clone();
+                            self.rtos_panel.export_label = "SimSo XML".into();
+                            Ok(json!({ "xml": xml }))
+                        }
+                        _ => {
+                            self.rtos_panel.rerun();
+                            Ok(serde_json::to_value(&self.rtos_panel.result).map_err(|e| e.to_string())?)
+                        }
+                    }
+                }
                 "ui_switch_tab" => {
                     let t = call.arguments.get("tab").and_then(|v| v.as_str()).unwrap_or("pcb3d");
                     self.tab = match t.to_ascii_lowercase().as_str() {
@@ -3103,6 +3189,8 @@ impl BrodusApp {
                         "simulation" | "sim" => Tab::Simulation,
                         "registers" | "reg" => Tab::Registers,
                         "ide" | "platformio" => Tab::EmbeddedIde,
+                        "saturn" | "saturn_pcb" => Tab::SaturnPcb,
+                        "rtos" | "simso" => Tab::RtosSim,
                         "manufacturing" | "mfg" => Tab::Manufacturing,
                         _ => Tab::Pcb3D,
                     };
@@ -3432,6 +3520,18 @@ impl eframe::App for BrodusApp {
                                 self.tab = Tab::Pcb3D;
                             }
                         });
+                }
+                Tab::SaturnPcb => {
+                    egui::Frame::none()
+                        .fill(Palette::PANEL_BG)
+                        .inner_margin(egui::Margin::same(12.0))
+                        .show(ui, |ui| self.saturn_panel.show(ui));
+                }
+                Tab::RtosSim => {
+                    egui::Frame::none()
+                        .fill(Palette::PANEL_BG)
+                        .inner_margin(egui::Margin::same(12.0))
+                        .show(ui, |ui| self.rtos_panel.show(ui));
                 }
                 Tab::Manufacturing => {
                     egui::Frame::none()
