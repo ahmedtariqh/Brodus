@@ -3703,4 +3703,32 @@ mod tests {
         assert!(anim.tick(0.016));
         assert!(anim.flip_progress < 1.0);
     }
+
+    #[test]
+    fn ai_tool_bridge_saturn_pcb_and_simso_rtos() {
+        let mut app = BrodusApp::default();
+        let s1 = app.execute_ai_tool(&ToolCall {
+            id: "s1".into(),
+            name: "saturn_pcb_calc".into(),
+            arguments: json!({"calc": "impedance", "width_mm": 0.28, "height_mm": 0.15, "er": 4.4, "target_z0": 50.0}),
+        });
+        assert!(!s1.is_error);
+        assert!(s1.output["z0_ohm"].as_f64().unwrap() > 40.0);
+
+        let r1 = app.execute_ai_tool(&ToolCall {
+            id: "r1".into(),
+            name: "rtos_simso_run".into(),
+            arguments: json!({"action": "simulate", "cpus": 2, "duration_ms": 100.0}),
+        });
+        assert!(!r1.is_error);
+        assert_eq!(r1.output["total_deadline_misses"], 0);
+
+        let r2 = app.execute_ai_tool(&ToolCall {
+            id: "r2".into(),
+            name: "rtos_simso_run".into(),
+            arguments: json!({"action": "export_freertos"}),
+        });
+        assert!(!r2.is_error);
+        assert!(r2.output["code"].as_str().unwrap().contains("xTaskCreatePinnedToCore"));
+    }
 }

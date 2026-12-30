@@ -641,13 +641,14 @@ struct SimJob {
     preemptions: u32,
     migrations: u32,
     end_cyc: Option<u64>,
+    follower_released: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum EvKind {
     Release(u32),
-    Deadline(u64),
     Complete(u64),
+    Deadline(u64),
     Tick,
     LaxitySwap,
 }
@@ -886,6 +887,7 @@ pub fn run_simulation(cfg: &SimConfig) -> SimulationResult {
                         preemptions: 0,
                         migrations: 0,
                         end_cyc: None,
+                        follower_released: false,
                     });
                     push_ev(&mut heap, dl_cyc, EvKind::Deadline(jid));
 
@@ -935,8 +937,9 @@ pub fn run_simulation(cfg: &SimConfig) -> SimulationResult {
                 }
             }
             EvKind::Complete(jid) => {
-                if let Some(job) = jobs.get((jid - 1) as usize) {
-                    if job.completed {
+                if let Some(job) = jobs.get_mut((jid - 1) as usize) {
+                    if job.completed && !job.follower_released {
+                        job.follower_released = true;
                         if let Some(follower) = task_by_id.get(&job.task_id).and_then(|t| t.followed_by) {
                             push_ev(&mut heap, now, EvKind::Release(follower));
                         }
@@ -1024,14 +1027,27 @@ pub fn run_simulation(cfg: &SimConfig) -> SimulationResult {
                     let cid = procs[ci].id;
                     let mut ovh = sched_ovh_cyc
                         + ((procs[ci].cs_overhead_ms + procs[ci].cl_overhead_ms) * (cpm as f64)).round() as u64;
+                    let mut migrated = false;
                     if let Some(prev_cid) = jobs[ni].last_cpu {
                         if prev_cid != cid {
                             jobs[ni].migrations += 1;
+                            migrated = true;
                             ovh += (procs[ci].migration_overhead_ms * (cpm as f64)).round() as u64;
                         }
                     }
                     cpu_cs_count[ci] += 1;
                     cpu_ovh_cyc[ci] += ovh;
+                    if ovh > 0 {
+                        gantt.push(GanttInterval {
+                            cpu_id: cid,
+                            task_id: Some(jobs[ni].task_id),
+                            task_name: if migrated { "MIG".into() } else { "CS".into() },
+                            job_id: Some(jobs[ni].id),
+                            start_ms: (now as f64) / (cpm as f64),
+                            end_ms: ((now + ovh) as f64) / (cpm as f64),
+                            state: if migrated { IntervalState::Migration } else { IntervalState::ContextSwitch },
+                        });
+                    }
                     if cfg.etm == ExecutionTimeModel::CacheAware && ovh > 0 {
                         jobs[ni].remaining_cyc += ovh / 2;
                     }
@@ -1209,6 +1225,61 @@ pub fn export_simso_xml(cfg: &SimConfig) -> String {
     xml
 }
 
+fn xml_attr<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("{key}=\"");
+    let start = line.find(&needle)? + needle.len();
+    let rest = &line[start..];
+    let end = rest.find('"')?;
+    Some(&rest[..end])
+}
+
+/// Zero-dependency SimSo `.xml` configuration importer (round-trips `export_simso_xml`).
+pub fn import_simso_xml(xml: &str) -> Result<SimConfig, String> {
+    let mut cfg = SimConfig::preset_stm32_single_core();
+    cfg.processors.clear();
+    cfg.tasks.clear();
+    for line in xml.lines() {
+        let l = line.trim();
+        if l.starts_with("<simulation") {
+            if let Some(cpm) = xml_attr(l, "cycles_per_ms").and_then(|s| s.parse::<u64>().ok()) {
+                cfg.cycles_per_ms = cpm.max(100);
+            }
+            if let Some(dur) = xml_attr(l, "duration").and_then(|s| s.parse::<f64>().ok()) {
+                cfg.duration_ms = (dur / cfg.cycles_per_ms as f64).max(1.0);
+            }
+        } else if l.starts_with("<processor") {
+            let id = xml_attr(l, "id").and_then(|s| s.parse::<u32>().ok()).unwrap_or(cfg.processors.len() as u32);
+            let name = xml_attr(l, "name").unwrap_or("CPU").to_string();
+            let speed = xml_attr(l, "speed").and_then(|s| s.parse::<f64>().ok()).unwrap_or(1.0);
+            let mut p = ProcessorSpec::standard(id);
+            p.name = name;
+            p.speed = speed;
+            cfg.processors.push(p);
+        } else if l.starts_with("<task") {
+            let id = xml_attr(l, "id").and_then(|s| s.parse::<u32>().ok()).unwrap_or((cfg.tasks.len() + 1) as u32);
+            let name = xml_attr(l, "name").unwrap_or("Task").to_string();
+            let period = xml_attr(l, "period").and_then(|s| s.parse::<f64>().ok()).unwrap_or(20.0);
+            let deadline = xml_attr(l, "deadline").and_then(|s| s.parse::<f64>().ok()).unwrap_or(period);
+            let wcet = xml_attr(l, "WCET").and_then(|s| s.parse::<f64>().ok()).unwrap_or(2.0);
+            let mut t = TaskSpec::periodic(id, &name, period, deadline, wcet);
+            if let Some(off) = xml_attr(l, "activationDate").and_then(|s| s.parse::<f64>().ok()) {
+                t.activation_offset_ms = off;
+            }
+            if let Some(ab) = xml_attr(l, "abort_on_miss") {
+                t.abort_on_miss = ab != "false";
+            }
+            cfg.tasks.push(t);
+        }
+    }
+    if cfg.processors.is_empty() {
+        cfg.processors.push(ProcessorSpec::standard(0));
+    }
+    if cfg.tasks.is_empty() {
+        return Err("No <task .../> elements found in SimSo XML".into());
+    }
+    Ok(cfg)
+}
+
 pub fn generate_freertos_c(cfg: &SimConfig) -> String {
     let mut code = String::new();
     code.push_str("/* Generated by Brodus RTOS (SimSo Engine) — FreeRTOS Task Skeleton */\n");
@@ -1342,5 +1413,23 @@ mod tests {
         assert!(freertos.contains("xTaskCreatePinnedToCore"));
         let zephyr = generate_zephyr_c(&cfg);
         assert!(zephyr.contains("K_THREAD_DEFINE"));
+
+        // XML import round-trip
+        let parsed = import_simso_xml(&xml).expect("XML import must succeed");
+        assert_eq!(parsed.processors.len(), cfg.processors.len());
+        assert_eq!(parsed.tasks.len(), cfg.tasks.len());
+        assert_eq!(parsed.tasks[0].name, "PID_Control");
+
+        // Precedence chain test: follower releases exactly once per predecessor job
+        let mut chain_cfg = SimConfig::preset_stm32_single_core();
+        chain_cfg.duration_ms = 50.0;
+        let mut t1 = TaskSpec::periodic(1, "Stage1", 25.0, 25.0, 3.0);
+        t1.followed_by = Some(2);
+        let mut t2 = TaskSpec::periodic(2, "Stage2", 0.0, 15.0, 2.0);
+        t2.task_type = TaskType::Aperiodic;
+        chain_cfg.tasks = vec![t1, t2];
+        let res = run_simulation(&chain_cfg);
+        let m2 = res.task_metrics.iter().find(|m| m.task_id == 2).unwrap();
+        assert_eq!(m2.jobs_completed, 2, "follower should complete exactly twice in 50ms");
     }
 }

@@ -513,7 +513,8 @@ pub struct ImpedanceResult {
 fn elliptic_k_ratio(k: f64) -> f64 {
     let k = k.clamp(1e-9, 1.0 - 1e-9);
     let kp = (1.0 - k * k).sqrt();
-    agm(1.0, k) / agm(1.0, kp)
+    // K(k) = pi / (2 * AGM(1, k')), so K(k') / K(k) = AGM(1, k') / AGM(1, k)
+    agm(1.0, kp) / agm(1.0, k)
 }
 
 fn agm(mut a: f64, mut b: f64) -> f64 {
@@ -1236,6 +1237,29 @@ pub fn awg_wire_table() -> Vec<AwgEntry> {
         .collect()
 }
 
+/// Exact RF & engineering unit conversions (Saturn Conversion Calculator tab).
+pub fn db_to_voltage_gain(db: f64) -> f64 {
+    10.0_f64.powf(db / 20.0)
+}
+
+pub fn voltage_gain_to_db(gain: f64) -> f64 {
+    20.0 * gain.max(1e-18).log10()
+}
+
+pub fn dbm_to_vrms(dbm: f64, z0_ohm: f64) -> f64 {
+    let p_w = 10.0_f64.powf((dbm - 30.0) / 10.0);
+    (p_w * z0_ohm.max(1e-6)).sqrt()
+}
+
+pub fn rect_to_polar(r: f64, x: f64) -> (f64, f64) {
+    ((r * r + x * x).sqrt(), x.atan2(r).to_degrees())
+}
+
+pub fn polar_to_rect(mag: f64, angle_deg: f64) -> (f64, f64) {
+    let rad = angle_deg.to_radians();
+    (mag * rad.cos(), mag * rad.sin())
+}
+
 // ============================================================================
 // Unit Tests (Verified Against Saturn PCB Toolkit v8.48 / IPC Standards)
 // ============================================================================
@@ -1319,5 +1343,35 @@ mod tests {
 
         let xr = calc_reactance(10.0, 100.0, 2533.0);
         assert!((xr.f_res_mhz - 10.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn cpw_elliptic_monotonicity_and_rf_conversions() {
+        // Narrower CPW trace MUST have strictly higher Z0 than wider trace
+        let narrow = calc_conductor_impedance(&ImpedanceInput {
+            topology: ImpedanceTopology::CoplanarWaveguide,
+            width_mm: 0.15,
+            cpw_gap_mm: 0.25,
+            er: 4.4,
+            target_z0_ohm: Some(50.0),
+            ..Default::default()
+        });
+        let wide = calc_conductor_impedance(&ImpedanceInput {
+            topology: ImpedanceTopology::CoplanarWaveguide,
+            width_mm: 1.00,
+            cpw_gap_mm: 0.25,
+            er: 4.4,
+            target_z0_ohm: None,
+            ..Default::default()
+        });
+        assert!(narrow.z0_ohm > wide.z0_ohm, "narrow={} wide={}", narrow.z0_ohm, wide.z0_ohm);
+        assert!(narrow.z0_ohm > 60.0 && wide.z0_ohm < 70.0);
+
+        // 0 dBm into 50 Ohm = 0.2236 Vrms
+        assert!((dbm_to_vrms(0.0, 50.0) - 0.2236).abs() < 0.002);
+        let (mag, deg) = rect_to_polar(3.0, 4.0);
+        assert!((mag - 5.0).abs() < 1e-6);
+        let (r, x) = polar_to_rect(mag, deg);
+        assert!((r - 3.0).abs() < 1e-6 && (x - 4.0).abs() < 1e-6);
     }
 }
